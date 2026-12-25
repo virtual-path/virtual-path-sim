@@ -1,18 +1,12 @@
 package com.virtualpath.sim.run;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 
 import org.springframework.stereotype.Service;
 
 import com.virtualpath.sim.common.UtcClock;
-import com.virtualpath.sim.des.DesKernel;
-import com.virtualpath.sim.des.SimEvent;
-import com.virtualpath.sim.des.SimKpi;
-import com.virtualpath.sim.des.SimulationResult;
 import com.virtualpath.sim.scenario.Scenario;
 import com.virtualpath.sim.scenario.ScenarioNotFoundException;
 import com.virtualpath.sim.scenario.ScenarioStore;
@@ -22,8 +16,13 @@ import com.virtualpath.sim.validation.ValidationResult;
 
 /**
  * Orchestrates synchronous simulation runs: validates the stored scenario with the deterministic
- * rule engine (rejecting scenarios with any error-severity violation), replays every seed through
- * the {@link DesKernel}, aggregates the KPIs and persists the run with its NDJSON event logs.
+ * rule engine (rejecting scenarios with any error-severity violation), resolves seeds and detail,
+ * replays every seed through the {@link RunSimulator}, aggregates the KPIs and persists the run
+ * with its NDJSON event logs.
+ *
+ * <p>The individual steps ({@link #prepare(SimRunRequest)}, {@link #simulate(PreparedRun)} and
+ * {@link #completedRecord(String, PreparedRun, SimulationOutcome, String)}) are shared with
+ * {@link AsyncRunService} so async runs validate at submission time and execute identically.</p>
  */
 @Service
 public class SimRunService {
@@ -31,22 +30,25 @@ public class SimRunService {
     private final ScenarioStore scenarioStore;
     private final ScenarioValidator scenarioValidator;
     private final RunStore runStore;
-    private final DesKernel kernel = new DesKernel();
+    private final RunSimulator simulator;
 
-    public SimRunService(ScenarioStore scenarioStore, ScenarioValidator scenarioValidator, RunStore runStore) {
+    public SimRunService(ScenarioStore scenarioStore, ScenarioValidator scenarioValidator, RunStore runStore,
+            RunSimulator simulator) {
         this.scenarioStore = scenarioStore;
         this.scenarioValidator = scenarioValidator;
         this.runStore = runStore;
+        this.simulator = simulator;
     }
 
     /**
-     * Executes and persists a simulation run.
+     * Loads the stored scenario, runs the deterministic rule engine, resolves the seeds and the
+     * detail level without executing the simulation.
      *
      * @throws ScenarioNotFoundException if the scenario is not stored (404)
      * @throws ScenarioInvalidException if the scenario has any error-severity rule violation (422)
-     * @throws RunRequestException if the requested seeds are duplicated (400)
+     * @throws RunRequestException if the requested seeds are duplicated or missing (400)
      */
-    public SimRunRecord createRun(SimRunRequest request) {
+    public PreparedRun prepare(SimRunRequest request) {
         String scenarioId = request.scenarioId();
         Scenario scenario = scenarioStore.findById(scenarioId)
                 .orElseThrow(() -> new ScenarioNotFoundException(scenarioId));
@@ -60,36 +62,57 @@ public class SimRunService {
         SimulationDetail configured = scenario.simulation() == null ? null : scenario.simulation().detail();
         SimulationDetail detail = request.detail() != null ? request.detail()
                 : configured != null ? configured : SimulationDetail.standard;
+        return new PreparedRun(scenario, seeds, detail);
+    }
 
-        List<SimKpi> kpis = new ArrayList<>(seeds.size());
-        Map<Integer, List<SimEvent>> eventsBySeed = new LinkedHashMap<>();
-        for (int seed : seeds) {
-            SimulationResult result = kernel.run(scenario, seed, detail);
-            kpis.add(result.kpi());
-            eventsBySeed.put(seed, result.events());
-        }
-        KpiAggregate aggregate = KpiAggregator.aggregate(kpis);
+    /**
+     * Simulates every seed of a prepared run.
+     */
+    public SimulationOutcome simulate(PreparedRun prepared) {
+        return simulator.simulate(prepared);
+    }
 
+    /**
+     * Executes and persists a simulation run synchronously.
+     *
+     * @throws ScenarioNotFoundException if the scenario is not stored (404)
+     * @throws ScenarioInvalidException if the scenario has any error-severity rule violation (422)
+     * @throws RunRequestException if the requested seeds are duplicated (400)
+     */
+    public SimRunRecord createRun(SimRunRequest request) {
+        PreparedRun prepared = prepare(request);
+        SimulationOutcome outcome = simulate(prepared);
         String runId = runStore.newRunId();
+        SimRunRecord record = completedRecord(runId, prepared, outcome, UtcClock.now());
+        return runStore.create(record, outcome.eventsBySeed());
+    }
+
+    /**
+     * Builds the persisted {@code COMPLETED} record (including event log references pointing at
+     * {@code /api/v1/sim-runs/<runId>/events?seed=<seed>}) for a finished simulation.
+     */
+    public SimRunRecord completedRecord(String runId, PreparedRun prepared, SimulationOutcome outcome,
+            String createdAt) {
+        List<Integer> seeds = prepared.seeds();
         List<EventLogRef> refs = new ArrayList<>(seeds.size());
         for (int seed : seeds) {
             refs.add(new EventLogRef(
                     seed,
-                    eventsBySeed.get(seed).size(),
+                    outcome.eventsBySeed().get(seed).size(),
                     FileRunStore.eventsFileName(seed),
                     "/api/v1/sim-runs/" + runId + "/events?seed=" + seed));
         }
-        SimRunRecord record = new SimRunRecord(
+        return new SimRunRecord(
                 runId,
-                scenario.scenarioId(),
+                prepared.scenario().scenarioId(),
                 SimRunRecord.STATUS_COMPLETED,
-                UtcClock.now(),
-                detail,
+                createdAt,
+                prepared.detail(),
                 seeds,
-                kpis,
-                aggregate,
-                refs);
-        return runStore.create(record, eventsBySeed);
+                outcome.kpis(),
+                outcome.aggregate(),
+                refs,
+                null);
     }
 
     private static List<Integer> resolveSeeds(List<Integer> requested, Scenario scenario) {

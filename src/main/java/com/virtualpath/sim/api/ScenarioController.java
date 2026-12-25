@@ -22,11 +22,15 @@ import com.virtualpath.sim.validation.ValidationResult;
 
 import jakarta.validation.Valid;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+
 /**
  * Scenario v1 store and rule validation endpoints ({@code /api/v1}).
  */
 @RestController
 @RequestMapping("/api/v1")
+@Tag(name = "Scenarios", description = "Scenario v1 storage and deterministic rule validation.")
 public class ScenarioController {
 
     private final ScenarioStore scenarioStore;
@@ -41,6 +45,7 @@ public class ScenarioController {
      * Stores a new scenario; returns 201 with the stored scenario and a {@code Location} header.
      */
     @PostMapping("/scenarios")
+    @Operation(summary = "Store a new scenario")
     public ResponseEntity<Scenario> createScenario(@Valid @RequestBody Scenario scenario) {
         Scenario created = scenarioStore.create(scenario);
         URI location = ServletUriComponentsBuilder.fromCurrentRequest()
@@ -54,6 +59,7 @@ public class ScenarioController {
      * Replaces a stored scenario; the path id must match the body {@code scenarioId}.
      */
     @PutMapping("/scenarios/{scenarioId}")
+    @Operation(summary = "Replace a stored scenario")
     public Scenario replaceScenario(
             @PathVariable String scenarioId,
             @Valid @RequestBody Scenario scenario) {
@@ -67,6 +73,7 @@ public class ScenarioController {
      * Returns a stored scenario by id.
      */
     @GetMapping("/scenarios/{scenarioId}")
+    @Operation(summary = "Get a stored scenario")
     public Scenario getScenario(@PathVariable String scenarioId) {
         return scenarioStore.findById(scenarioId)
                 .orElseThrow(() -> new ScenarioNotFoundException(scenarioId));
@@ -76,6 +83,7 @@ public class ScenarioController {
      * Lists summaries of all stored scenarios, ordered by {@code scenarioId}.
      */
     @GetMapping("/scenarios")
+    @Operation(summary = "List stored scenario summaries")
     public List<ScenarioSummary> listScenarios() {
         return scenarioStore.findAll().stream().map(ScenarioSummary::from).toList();
     }
@@ -84,6 +92,7 @@ public class ScenarioController {
      * Runs the deterministic rule engine against a stored scenario.
      */
     @PostMapping("/scenarios/{scenarioId}/validate")
+    @Operation(summary = "Validate a stored scenario with the deterministic rule engine")
     public ValidationResult validateStoredScenario(@PathVariable String scenarioId) {
         Scenario scenario = scenarioStore.findById(scenarioId)
                 .orElseThrow(() -> new ScenarioNotFoundException(scenarioId));
@@ -94,6 +103,7 @@ public class ScenarioController {
      * Validates a scenario supplied in the request body without storing it (draft validation).
      */
     @PostMapping("/validate")
+    @Operation(summary = "Validate a draft scenario supplied in the request body without storing it")
     public ValidationResult validateDraftScenario(@Valid @RequestBody Scenario scenario) {
         return scenarioValidator.validate(scenario);
     }

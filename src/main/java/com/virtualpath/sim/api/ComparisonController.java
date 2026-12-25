@@ -9,6 +9,8 @@ import com.virtualpath.sim.run.ComparisonRequest;
 import com.virtualpath.sim.run.ComparisonResult;
 import com.virtualpath.sim.run.ComparisonService;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 
 /**
@@ -16,6 +18,7 @@ import jakarta.validation.Valid;
  */
 @RestController
 @RequestMapping("/api/v1")
+@Tag(name = "Comparisons", description = "Compare two or more persisted runs against the first run (baseline).")
 public class ComparisonController {
 
     private final ComparisonService comparisonService;
@@ -28,6 +31,7 @@ public class ComparisonController {
      * Compares two or more persisted runs against the first run (the baseline).
      */
     @PostMapping("/comparisons")
+    @Operation(summary = "Compare two or more completed runs against the first run (baseline)")
     public ComparisonResult compare(@Valid @RequestBody ComparisonRequest request) {
         return comparisonService.compare(request);
     }

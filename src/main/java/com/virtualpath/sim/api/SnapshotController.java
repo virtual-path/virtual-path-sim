@@ -16,6 +16,8 @@ import com.virtualpath.sim.snapshot.SnapshotRequest;
 import com.virtualpath.sim.snapshot.SnapshotRecord;
 import com.virtualpath.sim.snapshot.SnapshotService;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 
 /**
@@ -23,6 +25,7 @@ import jakarta.validation.Valid;
  */
 @RestController
 @RequestMapping("/api/v1")
+@Tag(name = "Snapshots", description = "Immutable scenario snapshots with optional run KPI summaries.")
 public class SnapshotController {
 
     private final SnapshotService snapshotService;
@@ -36,6 +39,7 @@ public class SnapshotController {
      * {@code Location} header.
      */
     @PostMapping("/scenarios/{scenarioId}/snapshots")
+    @Operation(summary = "Take an immutable snapshot of a stored scenario")
     public ResponseEntity<SnapshotRecord> createSnapshot(
             @PathVariable String scenarioId,
             @Valid @RequestBody SnapshotRequest request) {
@@ -51,6 +55,7 @@ public class SnapshotController {
      * Lists snapshots of a stored scenario, newest first.
      */
     @GetMapping("/scenarios/{scenarioId}/snapshots")
+    @Operation(summary = "List snapshots of a stored scenario, newest first")
     public List<SnapshotRecord> listSnapshots(@PathVariable String scenarioId) {
         return snapshotService.listSnapshots(scenarioId);
     }
@@ -59,6 +64,7 @@ public class SnapshotController {
      * Returns one snapshot of a scenario.
      */
     @GetMapping("/scenarios/{scenarioId}/snapshots/{snapshotId}")
+    @Operation(summary = "Get one snapshot of a stored scenario")
     public SnapshotRecord getSnapshot(
             @PathVariable String scenarioId,
             @PathVariable String snapshotId) {

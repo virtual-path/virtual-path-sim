@@ -17,9 +17,19 @@ import jakarta.validation.constraints.Size;
  *              omitted. When present it must be non-empty, unique and non-negative.
  * @param detail optional event log detail level; defaults to {@code scenario.simulation.detail}
  *               when omitted
+ * @param async optional opt-in asynchronous execution flag (default {@code false}); the query
+ *              parameter {@code async} takes precedence over this field when both are supplied
  */
 public record SimRunRequest(
         @NotBlank String scenarioId,
         @Size(min = 1) List<@NotNull @Min(0) Integer> seeds,
-        SimulationDetail detail) {
+        SimulationDetail detail,
+        Boolean async) {
+
+    /**
+     * Backwards-compatible constructor for requests that do not specify {@code async}.
+     */
+    public SimRunRequest(String scenarioId, List<Integer> seeds, SimulationDetail detail) {
+        this(scenarioId, seeds, detail, null);
+    }
 }

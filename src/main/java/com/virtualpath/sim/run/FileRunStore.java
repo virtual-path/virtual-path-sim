@@ -7,7 +7,9 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -40,6 +42,11 @@ import com.virtualpath.sim.des.SimEventJson;
  * <p>Event files are written before {@code run.json}; the run is published to the in-memory cache
  * only after every file has been written, and existing runs are reloaded on startup. Runs are
  * listed newest first ({@code createdAt} descending, then {@code runId} descending).</p>
+ *
+ * <p>Async runs are first persisted as {@code QUEUED} (without event logs), transition to
+ * {@code RUNNING} and finally publish their event files plus the {@code COMPLETED} record (or a
+ * {@code FAILED} record with an error message). Pending records found on startup were interrupted
+ * by a restart and are marked {@code FAILED}.</p>
  */
 @Component
 public class FileRunStore implements RunStore {
@@ -47,6 +54,9 @@ public class FileRunStore implements RunStore {
     private static final Logger log = LoggerFactory.getLogger(FileRunStore.class);
     private static final Pattern RUN_ID = Pattern.compile("^run_[A-Za-z0-9]+$");
     private static final String RUN_FILE = "run.json";
+
+    /** Error recorded for async runs that were persisted as {@code QUEUED}/{@code RUNNING} but never finished. */
+    public static final String INTERRUPTED_ERROR = "Interrupted by service restart before completion.";
 
     private static final Comparator<SimRunRecord> NEWEST_FIRST = (a, b) -> {
         int byCreatedAt = compareDescending(a.createdAt(), b.createdAt());
@@ -90,9 +100,7 @@ public class FileRunStore implements RunStore {
         Objects.requireNonNull(eventsBySeed, "eventsBySeed");
         synchronized (writeLock) {
             String runId = record.runId();
-            if (runId == null || !RUN_ID.matcher(runId).matches()) {
-                throw new RunStorageException("Invalid run id '" + runId + "'.", null);
-            }
+            validateRunId(runId);
             Path runDir = directory.resolve(runId);
             if (runs.containsKey(runId) || Files.exists(runDir)) {
                 throw new RunStorageException("Simulation run '" + runId + "' already exists.", null);
@@ -109,13 +117,7 @@ public class FileRunStore implements RunStore {
                         SimEventJson.write(events, writer);
                     }
                 }
-                Path temp = Files.createTempFile(runDir, "run-", ".tmp");
-                try {
-                    objectMapper.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), record);
-                    moveAtomically(temp, runDir.resolve(RUN_FILE));
-                } finally {
-                    Files.deleteIfExists(temp);
-                }
+                writeRecord(runDir, record);
                 runs.put(runId, record);
                 return record;
             } catch (IOException | RuntimeException ex) {
@@ -125,6 +127,101 @@ public class FileRunStore implements RunStore {
                 }
                 throw new RunStorageException(
                         "Failed to persist simulation run '" + runId + "' to " + runDir + ".", ex);
+            }
+        }
+    }
+
+    @Override
+    public SimRunRecord createPending(SimRunRecord record) {
+        Objects.requireNonNull(record, "record");
+        synchronized (writeLock) {
+            String runId = record.runId();
+            validateRunId(runId);
+            Path runDir = directory.resolve(runId);
+            if (runs.containsKey(runId) || Files.exists(runDir)) {
+                throw new RunStorageException("Simulation run '" + runId + "' already exists.", null);
+            }
+            try {
+                Files.createDirectories(runDir);
+                writeRecord(runDir, record);
+                runs.put(runId, record);
+                return record;
+            } catch (IOException | RuntimeException ex) {
+                deleteRecursively(runDir);
+                if (ex instanceof RunStorageException storageException) {
+                    throw storageException;
+                }
+                throw new RunStorageException(
+                        "Failed to persist simulation run '" + runId + "' to " + runDir + ".", ex);
+            }
+        }
+    }
+
+    @Override
+    public SimRunRecord update(SimRunRecord record) {
+        Objects.requireNonNull(record, "record");
+        synchronized (writeLock) {
+            String runId = record.runId();
+            validateRunId(runId);
+            Path runDir = directory.resolve(runId);
+            if (!runs.containsKey(runId) || !Files.isDirectory(runDir)) {
+                throw new RunStorageException("Simulation run '" + runId + "' does not exist.", null);
+            }
+            try {
+                writeRecord(runDir, record);
+                runs.put(runId, record);
+                return record;
+            } catch (IOException ex) {
+                throw new RunStorageException(
+                        "Failed to update simulation run '" + runId + "' in " + runDir + ".", ex);
+            }
+        }
+    }
+
+    @Override
+    public SimRunRecord complete(SimRunRecord record, Map<Integer, List<SimEvent>> eventsBySeed) {
+        Objects.requireNonNull(record, "record");
+        Objects.requireNonNull(eventsBySeed, "eventsBySeed");
+        synchronized (writeLock) {
+            String runId = record.runId();
+            validateRunId(runId);
+            Path runDir = directory.resolve(runId);
+            boolean existing = runs.containsKey(runId) && Files.isDirectory(runDir);
+            if (!existing) {
+                // Allow publishing a finished run directly (idempotent with a preceding createPending).
+                return create(record, eventsBySeed);
+            }
+            List<Path> written = new ArrayList<>();
+            try {
+                for (int seed : record.seeds()) {
+                    List<SimEvent> events = eventsBySeed.get(seed);
+                    if (events == null) {
+                        throw new RunStorageException("Missing event log for seed " + seed + " of run '" + runId + "'.", null);
+                    }
+                    Path eventsFile = runDir.resolve(eventsFileName(seed));
+                    try (BufferedWriter writer = Files.newBufferedWriter(eventsFile, StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                        SimEventJson.write(events, writer);
+                    }
+                    written.add(eventsFile);
+                }
+                writeRecord(runDir, record);
+                runs.put(runId, record);
+                return record;
+            } catch (IOException | RuntimeException ex) {
+                // Roll back the event files of this attempt; the previous (RUNNING) record stays published.
+                for (Path path : written) {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException cleanupFailure) {
+                        log.warn("Could not clean up {} after failed run completion: {}", path, cleanupFailure.getMessage());
+                    }
+                }
+                if (ex instanceof RunStorageException storageException) {
+                    throw storageException;
+                }
+                throw new RunStorageException(
+                        "Failed to complete simulation run '" + runId + "' in " + runDir + ".", ex);
             }
         }
     }
@@ -175,6 +272,22 @@ public class FileRunStore implements RunStore {
 
     // ------------------------------------------------------------------ internals
 
+    private static void validateRunId(String runId) {
+        if (runId == null || !RUN_ID.matcher(runId).matches()) {
+            throw new RunStorageException("Invalid run id '" + runId + "'.", null);
+        }
+    }
+
+    private void writeRecord(Path runDir, SimRunRecord record) throws IOException {
+        Path temp = Files.createTempFile(runDir, "run-", ".tmp");
+        try {
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), record);
+            moveAtomically(temp, runDir.resolve(RUN_FILE));
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
     private void loadExisting() {
         try (Stream<Path> children = Files.list(directory)) {
             List<Path> runDirectories = children
@@ -204,13 +317,48 @@ public class FileRunStore implements RunStore {
                 log.warn("Skipping {}: directory name does not match runId '{}'", recordFile, record.runId());
                 return;
             }
-            if (record.aggregate() == null) {
+            boolean completed = record.status() == null || SimRunRecord.STATUS_COMPLETED.equals(record.status());
+            if (record.aggregate() == null && completed) {
                 log.warn("Skipping {}: run record has no aggregate KPIs", recordFile);
                 return;
+            }
+            if (isUnfinished(record.status())) {
+                record = recoverInterrupted(runDirectory, record);
             }
             runs.put(record.runId(), record);
         } catch (IOException | RuntimeException ex) {
             log.warn("Skipping unreadable simulation run {}: {}", recordFile, ex.getMessage());
+        }
+    }
+
+    private static boolean isUnfinished(String status) {
+        return SimRunRecord.STATUS_QUEUED.equals(status) || SimRunRecord.STATUS_RUNNING.equals(status);
+    }
+
+    /**
+     * An async run that was QUEUED or RUNNING when the service stopped can never finish; mark it
+     * FAILED on disk and in memory so clients do not poll forever.
+     */
+    private SimRunRecord recoverInterrupted(Path runDirectory, SimRunRecord record) {
+        SimRunRecord failed = new SimRunRecord(
+                record.runId(),
+                record.scenarioId(),
+                SimRunRecord.STATUS_FAILED,
+                record.createdAt(),
+                record.detail(),
+                record.seeds(),
+                record.kpis(),
+                null,
+                List.of(),
+                INTERRUPTED_ERROR);
+        try {
+            writeRecord(runDirectory, failed);
+            log.warn("Marked unfinished simulation run {} ({}) as FAILED: {}",
+                    record.runId(), record.status(), INTERRUPTED_ERROR);
+            return failed;
+        } catch (IOException ex) {
+            log.warn("Could not mark unfinished simulation run {} as FAILED: {}", record.runId(), ex.getMessage());
+            return failed;
         }
     }
 

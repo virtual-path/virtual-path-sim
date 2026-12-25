@@ -8,6 +8,9 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+
 /**
  * Service metadata endpoints.
  *
@@ -15,6 +18,7 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 @RequestMapping("/api/v1")
+@Tag(name = "System", description = "Service health and contract metadata.")
 public class SystemController {
 
     private final String version;
@@ -24,6 +28,7 @@ public class SystemController {
     }
 
     @GetMapping("/health")
+    @Operation(summary = "Service health, version and contract version")
     public Map<String, Object> health() {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", "UP");
@@ -34,6 +39,7 @@ public class SystemController {
     }
 
     @GetMapping("/meta")
+    @Operation(summary = "Service metadata and supported contract versions")
     public Map<String, Object> meta() {
         Map<String, Object> contracts = new LinkedHashMap<>();
         contracts.put("scenario", "1.0");

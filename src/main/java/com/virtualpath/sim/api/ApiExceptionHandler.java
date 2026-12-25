@@ -22,7 +22,10 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
 import com.virtualpath.sim.run.ComparisonRequestException;
+import com.virtualpath.sim.run.EventFilterException;
+import com.virtualpath.sim.run.RunNotCompletedException;
 import com.virtualpath.sim.run.RunNotFoundException;
+import com.virtualpath.sim.run.RunQueueFullException;
 import com.virtualpath.sim.run.RunRequestException;
 import com.virtualpath.sim.run.RunSeedNotFoundException;
 import com.virtualpath.sim.run.RunStorageException;
@@ -95,6 +98,24 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     public ResponseEntity<ApiError> handleRunRequest(RunRequestException ex) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .body(new ApiError("INVALID_RUN_REQUEST", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(EventFilterException.class)
+    public ResponseEntity<ApiError> handleEventFilter(EventFilterException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiError("INVALID_EVENT_FILTER", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(RunNotCompletedException.class)
+    public ResponseEntity<ApiError> handleRunNotCompleted(RunNotCompletedException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new ApiError("RUN_NOT_COMPLETED", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(RunQueueFullException.class)
+    public ResponseEntity<ApiError> handleRunQueueFull(RunQueueFullException ex) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ApiError("RUN_QUEUE_FULL", ex.getMessage(), null));
     }
 
     @ExceptionHandler(RunStorageException.class)

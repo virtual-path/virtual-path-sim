@@ -7,7 +7,7 @@
 - **MES**（`virtual-path-mes`）的 AI 编排器与方案工作台调用本服务做校验、仿真与方案对比；
 - 本服务**不耦合 MES 交易数据模型**，通过 `contracts/` 下的 JSON Schema 与 REST API 与三方协作。
 
-> 当前状态：**M2 已完成（`0.1.0-SNAPSHOT`）**——契约 Schema v1、带严格 JSON 绑定的 Scenario v1 领域模型与文件型存储、确定性规则校验引擎（17 条规则代码）、带按 key 派生确定性 RNG 与虚拟时钟事件调度的 DES 内核、KPI 与 NDJSON 事件日志（SimEvent v1）、同步运行 API、A/B/N 方案对比 API、不可变方案快照，以及 M2 剩余规则均已实现并通过测试。
+> 当前状态：**M2 已完成（`0.1.0-SNAPSHOT`）**——契约 Schema v1、带严格 JSON 绑定的 Scenario v1 领域模型与文件型存储、确定性规则校验引擎（17 条规则代码）、带按 key 派生确定性 RNG 与虚拟时钟事件调度的 DES 内核、KPI 与 NDJSON 事件日志（SimEvent v1）、同步与可选异步运行 API、带过滤与 gzip 压缩的事件流、A/B/N 方案对比 API、不可变方案快照、OpenAPI 文档（`/v3/api-docs`）与 Swagger UI，均已实现并通过测试。
 
 ---
 
@@ -35,7 +35,8 @@
 | **确定性规则校验** | 已完成 | 纯函数规则引擎，共 17 条规则代码（重复 ID、路线完整性、工单产品、连接完整性与可达性、旋转 OBB footprint 重叠与间隙、通道宽度、班次窗口/休息/重叠、分布语义、产能与班次日历、BOM 完整性、交期可达性、产品覆盖）。`ValidationResult` v1 按规范排序输出；3 套示例方案均以零违规通过校验 |
 | **DES 内核** | 已完成 | 纯 Java 虚拟时钟事件调度（优先队列 + 插入序号打破平局）、按 key 派生的确定性 RNG、工单/作业/机器/缓冲区/班次/故障实体、换型、报废、阻塞与饥饿、班次/休息暂停、直达边或 Dijkstra 最短路运输、全部 7 种分布。50 工位 × 500 工单 × 8h 单线程远低于 2s |
 | **KPI 与事件日志** | 已完成 | 产出、提前期（均值与 P95）、交期达成率、报废、各工位状态时长/占比、利用率、OEE（可用率 × 表现 × 质量）、瓶颈排序、确定性告警；SimEvent v1 NDJSON 日志支持 `minimal` / `standard` / `full` 三档明细 |
-| **运行、对比与快照** | 已完成 | 同步 `/sim-runs`（非法方案拒绝并返回完整 `ValidationResult`）、`/sim-runs/{id}/events` NDJSON 流式下载、`/comparisons` 相对首个运行的标量 KPI 与工位利用率差值表、不可变 `/scenarios/{id}/snapshots`（含 SHA-256 内容哈希、时间戳与可选运行 KPI 摘要） |
+| **运行、对比与快照** | 已完成 | `/sim-runs` 默认同步（非法方案拒绝并返回完整 `ValidationResult`），可选异步（`async=true`：`202 QUEUED` → `RUNNING` → `COMPLETED`/`FAILED`、有界执行器、队列满 `503 RUN_QUEUE_FULL`）；`/sim-runs/{id}/events` NDJSON 流式下载支持 `from`/`to`/`stationId`/`entityType`/`types`/`limit` 过滤与 gzip；`/comparisons` 相对首个运行的标量 KPI 与工位利用率差值表；不可变 `/scenarios/{id}/snapshots`（含 SHA-256 内容哈希、时间戳与可选运行 KPI 摘要） |
+| **OpenAPI 文档** | 已完成 | `springdoc-openapi-starter-webmvc-ui` 2.6.0 在 `/v3/api-docs` 提供 OpenAPI 3 JSON 文档（标题 `virtual-path-sim`、版本 `0.1.0`，列出全部 `/api/v1` 路径），在 `/swagger-ui.html` 提供 Swagger UI；`/actuator/health` 保持可用 |
 
 ### 规则代码（17 条）
 
@@ -175,26 +176,33 @@
 # 1) 启动服务（默认端口 8090；可用 SIM_PORT、SIM_SCENARIO_DIR、SIM_RUN_DIR、SIM_SNAPSHOT_DIR 覆盖）
 mvn spring-boot:run
 
-# 2) 健康检查
+# 2) 健康检查、OpenAPI 文档与 Swagger UI
 curl http://localhost:8090/api/v1/health
 # {"status":"UP","service":"virtual-path-sim","version":"0.1.0","schemaVersion":"1.0"}
+curl http://localhost:8090/v3/api-docs          # OpenAPI 3 JSON（全部 /api/v1 路径；info.title=virtual-path-sim，info.version=0.1.0）
+# Swagger UI: http://localhost:8090/swagger-ui.html
 
 # 3) 存入并校验检测线示例方案
 curl -X POST http://localhost:8090/api/v1/scenarios -H "Content-Type: application/json" --data-binary "@contracts/examples/scenario-inspection-line.json"
 curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/validate
 # {"schemaVersion":"1.0","scenarioId":"scn_inspection_line","valid":true,"violations":[],"summary":{"errors":0,"warnings":0,"infos":0}}
 
-# 4) 运行仿真（同步执行全部配置 seed；201 返回 runId、各 seed 的 kpis、aggregate 与 eventLogRefs）
+# 4) 运行仿真（默认同步执行全部配置 seed；201 返回 runId、各 seed 的 kpis、aggregate 与 eventLogRefs）
 curl -X POST http://localhost:8090/api/v1/sim-runs -H "Content-Type: application/json" -d '{"scenarioId":"scn_inspection_line"}'
 curl http://localhost:8090/api/v1/sim-runs
 curl "http://localhost:8090/api/v1/sim-runs/<runId>/events?seed=1"   # NDJSON 流
+# 4b) 过滤 + gzip 压缩事件流（from 含、to 不含）
+curl --compressed -H "Accept-Encoding: gzip" "http://localhost:8090/api/v1/sim-runs/<runId>/events?seed=1&from=0&to=600&stationId=st_10&entityType=machine&types=machine.state&limit=20"
+# 4c) 可选异步运行：202 Accepted 返回 QUEUED，随后轮询 GET /api/v1/sim-runs/<runId> 直至 COMPLETED
+curl -X POST "http://localhost:8090/api/v1/sim-runs?async=true" -H "Content-Type: application/json" -d '{"scenarioId":"scn_inspection_line"}'
+curl http://localhost:8090/api/v1/sim-runs/<runId>
 
 # 5) 生成带运行摘要的方案快照，并将两次运行与首个运行对比
 curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots -H "Content-Type: application/json" -d '{"label":"baseline","runIds":["<runId>"]}'
 curl http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots
 curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: application/json" -d '{"runIds":["<runIdA>","<runIdB>"]}'
 
-# 6) Java 构建与测试（215 个测试，含 50 工位 × 500 工单 × 8h 性能测试）
+# 6) Java 构建与测试（246 个测试，含 50 工位 × 500 工单 × 8h 性能测试）
 mvn test
 
 # 7) 契约测试（JSON Schema + 示例 fixture，43 个测试）
@@ -214,10 +222,10 @@ py -3 -m pytest contracts/tests -q
 | GET | `/scenarios` | 按 `scenarioId` 排序返回摘要列表：`{ "scenarioId", "name", "zones", "stations", "products", "orders" }` |
 | POST | `/scenarios/{scenarioId}/validate` | 校验已存方案并返回 `ValidationResult` v1（`200`）；不存在 `404` |
 | POST | `/validate` | 校验请求体中的方案**但不存储**（草稿校验），返回 `ValidationResult` v1（`200`）；负载非法 `400` |
-| POST | `/sim-runs` | 先用规则引擎校验已存方案，再仿真全部 seed 并持久化运行。`201` + 运行记录 + `Location`；`400` 请求非法；`404` 方案不存在；`422` 方案存在 error 级规则违规（错误体带 `details` 及 `validation` 中的完整 `ValidationResult`） |
-| GET | `/sim-runs` | 按最新优先（`createdAt` 降序，其次 `runId` 降序）列出运行记录；可选 `?scenarioId=` 过滤 |
-| GET | `/sim-runs/{runId}` | 单个运行记录（`200`）；`404` `RUN_NOT_FOUND` |
-| GET | `/sim-runs/{runId}/events?seed=<seed>` | 以 `Content-Type: application/x-ndjson` 流式返回某个 seed 的 NDJSON 事件日志；`seed` 省略时取该运行首个 seed；`404` `RUN_NOT_FOUND` / `RUN_SEED_NOT_FOUND` |
+| POST | `/sim-runs` | 先用规则引擎校验已存方案，再仿真全部 seed 并持久化运行。默认同步：`201` + `COMPLETED` 运行记录 + `Location`。可选异步（查询参数 `?async=true` 或请求体 `"async": true`）：`202` + `QUEUED` 运行记录 + `Location`，由有界后台执行器执行。两种模式：`400` 请求非法；`404` 方案不存在；`422` 方案存在 error 级规则违规（错误体带 `details` 及 `validation` 中的完整 `ValidationResult`）；异步队列已满：`503` `RUN_QUEUE_FULL` |
+| GET | `/sim-runs` | 按最新优先（`createdAt` 降序，其次 `runId` 降序）列出运行记录（含 `QUEUED` / `RUNNING` / `FAILED` 异步运行）；可选 `?scenarioId=` 过滤 |
+| GET | `/sim-runs/{runId}` | 单个运行记录（`200`）：当前 `status`，`COMPLETED` 时带 KPIs/aggregate，`FAILED` 时带 `error`；`404` `RUN_NOT_FOUND` |
+| GET | `/sim-runs/{runId}/events` | 以 `Content-Type: application/x-ndjson` 流式返回某个 seed 的 NDJSON 事件日志。可选查询参数 `seed`、`from`、`to`、`stationId`、`entityType`、`types`、`limit`；请求带 `Accept-Encoding: gzip` 时返回 gzip 压缩体。`seed` 省略时取该运行首个 seed；`400` `INVALID_EVENT_FILTER` / `BAD_REQUEST`；`404` `RUN_NOT_FOUND` / `RUN_SEED_NOT_FOUND`；运行处于 `QUEUED`、`RUNNING` 或 `FAILED` 时 `409` `RUN_NOT_COMPLETED` |
 | POST | `/comparisons` | 将 ≥ 2 个已持久化运行与首个运行（基线）对比；`400` 非法/重复 ID；`404` 运行不存在 |
 | POST | `/scenarios/{scenarioId}/snapshots` | 对已存方案生成不可变快照。`201` + 快照 + `Location`；`404` 方案/运行不存在；`400` 运行属于其他方案 |
 | GET | `/scenarios/{scenarioId}/snapshots` | 按最新优先（`createdAt` 降序，其次 `snapshotId` 降序）列出该方案快照；`404` 方案不存在 |
@@ -225,19 +233,33 @@ py -3 -m pytest contracts/tests -q
 | GET | `/health` | 服务状态、版本、契约版本 |
 | GET | `/meta` | 服务元信息与各契约版本号 |
 | GET | `/actuator/health` | Actuator 健康检查（含 liveness / readiness 探针） |
+| GET | `/v3/api-docs` | OpenAPI 3 JSON 文档（`info.title` = `virtual-path-sim`，`info.version` = `0.1.0`），列出全部 `/api/v1` 路径与 Schema；供 MES 网关 OpenAPI 聚合使用 |
+| GET | `/swagger-ui.html` | Swagger UI（重定向到 `/swagger-ui/index.html`）；其配置位于 `/v3/api-docs/swagger-config` |
 
 #### 运行仿真
 
 `POST /api/v1/sim-runs` 请求体（拒绝未知属性）：
 
 ```json
-{ "scenarioId": "scn_inspection_line", "seeds": [1, 2], "detail": "standard" }
+{ "scenarioId": "scn_inspection_line", "seeds": [1, 2], "detail": "standard", "async": false }
 ```
 
 - `scenarioId`（必填）：已存方案，先经规则引擎校验。**存在任何 error 级违规即拒绝运行**并返回 `422 SCENARIO_INVALID`；warning 与 info 不阻塞运行。
 - `seeds`（可选）：非空、不重复、非负整数；省略时取 `scenario.simulation.seeds`。
 - `detail`（可选）：`minimal` | `standard` | `full`；省略时取 `scenario.simulation.detail`。
-- 同步执行；`status` 恒为 `COMPLETED`。
+- `async`（可选，默认 `false`）：可选异步执行。也可通过查询参数 `?async=true|false` 提供；两者同时出现时**查询参数优先于请求体字段**。校验（`404` 方案、`422` 规则违规、`400` seed/请求体）始终在提交时同步完成，之后才可能入队。
+
+**同步模式（默认，`async=false`）**：内核在响应前跑完全部 seed；`201 Created`，`status: "COMPLETED"`，带 `Location: /api/v1/sim-runs/{runId}` 头。既有行为不变。
+
+**异步模式（`async=true`）**：
+
+1. 运行按与同步完全相同的方式校验，随后以 `QUEUED` 持久化（尚无事件日志），返回 `202 Accepted`，带 `Location: /api/v1/sim-runs/{runId}` 与 `QUEUED` 状态的 `SimRunRecord`（`kpis: []`、`eventLogRefs: []`，无 `aggregate`、无 `error`）。
+2. 运行被交给有界 `ThreadPoolTaskExecutor`（`sim.async.core-pool-size` 默认 `1`、`sim.async.max-pool-size` 默认 `2`、`sim.async.queue-capacity` 默认 `4`、`sim.async.await-termination-seconds` 默认 `30`，通过 `@PreDestroy` 优雅关闭）。工作线程先把持久化记录更新为 `RUNNING`，仿真全部 seed，最后发布 `events-<seed>.ndjson` 与 `COMPLETED` 记录（或带 `error` 的 `FAILED` 记录）。
+3. `GET /api/v1/sim-runs/{runId}` 随时返回当前状态：`QUEUED` → `RUNNING` → `COMPLETED`（带 KPIs、aggregate 与 `eventLogRefs`）或 `FAILED`（`error` 为失败原因，最长 1000 字符；`kpis`/`eventLogRefs` 保持为空，省略 `aggregate`）。
+4. 运行处于 `QUEUED`、`RUNNING` 或 `FAILED` 时，`GET /api/v1/sim-runs/{runId}/events` 返回 `409 RUN_NOT_COMPLETED`；只有 `COMPLETED` 的运行才有事件日志。
+5. **队列已满**：所有工作线程忙碌且队列已满时，提交被拒绝并返回 `503 RUN_QUEUE_FULL`（`error: "RUN_QUEUE_FULL"`，消息中包含被拒绝的 `runId`）；被拒绝的运行仍记录为 `FAILED`，`error: "Async run was rejected because the background executor queue is full."`（无事件日志）。
+6. **重启恢复**：启动时在磁盘上发现状态为 `QUEUED` 或 `RUNNING` 的记录无法继续执行，会被标记为 `FAILED`，`error: "Interrupted by service restart before completion."`。
+7. 记录字段为增量扩展：`status` 取值 `QUEUED` | `RUNNING` | `COMPLETED` | `FAILED`，`error`（可选，仅失败时出现）承载失败原因。同步运行及所有历史运行文件仍为 `COMPLETED` 且无 `error`。
 
 `201 Created` 响应（`SimRunRecord`，同时持久化为 `<run-dir>/<runId>/run.json`，`GET /sim-runs/{runId}` 返回同一记录）：
 
@@ -266,7 +288,47 @@ py -3 -m pytest contracts/tests -q
 }
 ```
 
-`GET /api/v1/sim-runs/{runId}/events?seed=<seed>` 以 `application/x-ndjson;charset=UTF-8` 流式返回文件 `<run-dir>/<runId>/events-<seed>.ndjson`；每行一个 SimEvent v1 对象，行数等于该 seed KPI 的 `eventCount` 与对应 `eventLogRef` 的 `events`。未知运行或 seed 返回统一 JSON 错误体 `404`。
+`GET /api/v1/sim-runs/{runId}/events` 以 `application/x-ndjson;charset=UTF-8` 流式返回文件 `<run-dir>/<runId>/events-<seed>.ndjson`；每行一个 SimEvent v1 对象，无过滤时行数等于该 seed KPI 的 `eventCount` 与对应 `eventLogRef` 的 `events`。未知运行或 seed 返回统一 JSON 错误体 `404`；状态不是 `COMPLETED` 的运行返回 `409 RUN_NOT_COMPLETED`。
+
+`async=true` 的 `202 Accepted` 响应（`QUEUED` 记录；`GET /sim-runs/{runId}` 随后可见 `RUNNING`，完成后字段与上方同步示例一致，失败时为 `FAILED` 并带 `error`）：
+
+```json
+{
+  "runId": "run_5f0c2a91d4b8e6a1",
+  "scenarioId": "scn_inspection_line",
+  "status": "QUEUED",
+  "createdAt": "2026-12-25T13:04:05.123Z",
+  "detail": "standard",
+  "seeds": [1, 2, 3],
+  "kpis": [],
+  "eventLogRefs": []
+}
+```
+
+##### 事件流过滤与压缩
+
+全部查询参数均可选，多个条件按 **AND** 组合；不带任何参数时日志逐字节原样输出。
+
+| 查询参数 | 类型 | 语义 |
+| --- | --- | --- |
+| `seed` | 整数 | 要读取的 seed 日志；省略时取该运行首个 seed；不在该运行中的 seed 返回 `404 RUN_SEED_NOT_FOUND` |
+| `from` | 数值（秒） | 下界，**包含**：保留 `t >= from` 的事件 |
+| `to` | 数值（秒） | 上界，**不包含**：保留 `t < to` 的事件；`from == to` 时输出空体 |
+| `stationId` | 字符串 | 保留 `stationId` 等于该值的事件，**或** `entityId` 等于该值的事件（如 `machine.state`：其 `entityId` 为工位 ID 且没有 `stationId` 字段），**或** 缓冲区事件中 `entityId` 以 `<stationId>.` 开头的事件（如 `st_10.in`、`st_10.out`） |
+| `entityType` | 枚举 | `job`、`machine`、`buffer`、`order`、`shift` 之一 |
+| `types` | 逗号分隔列表 | `job.arrive`、`job.start`、`job.finish`、`machine.state`、`buffer.push`、`buffer.pop`、`order.done`、`shift.change` 的子集（去空白、忽略重复、与顺序无关） |
+| `limit` | 整数 ≥ 0 | 最多输出的**匹配**行数；`0` 返回空体；达到上限后立即停止读取文件 |
+
+- 带过滤时逐行读取文件并写出（不会把整份日志载入内存），每条输出为原始 NDJSON 行加 `\n`；无匹配时返回 `200` 与零长度响应体。
+- 非法取值返回 `400 INVALID_EVENT_FILTER`：`from > to`、`from`/`to` 非有限值、`stationId` 为空白、未知 `entityType`、未知/空 `types`（或含空项）、负数 `limit`。`from`/`to`/`limit` 无法解析为数字时仍为 `400 BAD_REQUEST`。校验顺序：未知运行（`404 RUN_NOT_FOUND`）→ 未完成（`409 RUN_NOT_COMPLETED`）→ 过滤参数合法性（`400`）→ seed 是否属于该运行（`404 RUN_SEED_NOT_FOUND`）。
+- **gzip**：请求带 `Accept-Encoding: gzip`（或 `x-gzip`，或 `*`；`gzip;q=0` 即使在 `*` 存在时也禁用压缩）时，响应带 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`，响应体为 gzip 压缩后的 NDJSON（`Content-Type` 仍为 `application/x-ndjson;charset=UTF-8`）。整份日志、过滤后的日志与空结果均适用；不带该请求头时返回未压缩内容。示例：`curl --compressed -H "Accept-Encoding: gzip" ".../events?seed=1&from=0&to=600&stationId=st_10&types=machine.state&limit=20"`。
+
+#### OpenAPI 文档
+
+- 由 `springdoc-openapi-starter-webmvc-ui` **2.6.0**（兼容 Spring Boot 3.3.13）生成，并在 `application.yml` 中配置（`springdoc.api-docs.path=/v3/api-docs`、`springdoc.swagger-ui.path=/swagger-ui.html`、`springdoc.packages-to-scan=com.virtualpath.sim.api`）。
+- `GET /v3/api-docs` 返回 OpenAPI 3 JSON 文档：`info.title` = `virtual-path-sim`，`info.version` = `0.1.0`，`paths` 列出全部 `/api/v1` 端点（`/scenarios`、`/scenarios/{scenarioId}`、`/scenarios/{scenarioId}/validate`、`/validate`、`/sim-runs`、`/sim-runs/{runId}`、`/sim-runs/{runId}/events`、`/comparisons`、`/scenarios/{scenarioId}/snapshots`、`/scenarios/{scenarioId}/snapshots/{snapshotId}`、`/health`、`/meta`），并包含事件过滤查询参数与 `async` 标志（查询参数及 `SimRunRequest.async`）。
+- `GET /swagger-ui.html` 重定向到 `/swagger-ui/index.html`（Swagger UI，配置位于 `/v3/api-docs/swagger-config`）。
+- `/actuator/health` 与 `/api/v1/health` 保持可用；actuator 端点不进入生成的 API 文档。
 
 #### 方案对比
 
@@ -329,9 +391,10 @@ py -3 -m pytest contracts/tests -q
 | --- | --- | --- |
 | 400 | `VALIDATION_FAILED` | Bean Validation 拒绝请求负载（方案、运行请求、对比或快照） |
 | 400 | `MALFORMED_JSON` | 请求体缺失/语法错误、未知属性、未知/缺失 `dist`、值类型错误或非法枚举 |
-| 400 | `BAD_REQUEST` | 请求参数无法转换（如 `seed` 非数字） |
+| 400 | `BAD_REQUEST` | 请求参数无法转换（如 `seed`、`from`、`to`、`limit` 非数字） |
+| 400 | `INVALID_EVENT_FILTER` | 事件流过滤参数语义非法：`from > to`、`from`/`to` 非有限值、`stationId` 为空白、未知 `entityType`、未知/空 `types`、负数 `limit` |
 | 400 | `SCENARIO_ID_MISMATCH` | `PUT /scenarios` 请求体 `scenarioId` 与路径不一致 |
-| 400 | `INVALID_RUN_REQUEST` | `POST /sim-runs` 的 `seeds` 重复 |
+| 400 | `INVALID_RUN_REQUEST` | `POST /sim-runs` 的 `seeds` 重复（同步或异步） |
 | 400 | `INVALID_COMPARISON_REQUEST` | `POST /comparisons` 的 `runIds` 重复 |
 | 400 | `INVALID_SNAPSHOT_REQUEST` | 快照引用了属于其他方案的运行 |
 | 404 | `SCENARIO_NOT_FOUND` | 方案 ID 不存在 |
@@ -341,9 +404,11 @@ py -3 -m pytest contracts/tests -q
 | 404 | `NOT_FOUND` | 未知端点 |
 | 405 | `METHOD_NOT_ALLOWED` | 路径不支持该方法 |
 | 409 | `SCENARIO_ALREADY_EXISTS` | `POST /scenarios` 的 `scenarioId` 已存在 |
+| 409 | `RUN_NOT_COMPLETED` | 对状态为 `QUEUED`、`RUNNING` 或 `FAILED` 的运行请求 `GET /sim-runs/{runId}/events`（仅 `COMPLETED` 运行有事件日志） |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | 请求 `Content-Type` 不是 JSON |
 | 422 | `SCENARIO_INVALID` | `POST /sim-runs` 的方案存在 error 级规则违规；`details` 列出 `CODE: message`，`validation` 内嵌完整 `ValidationResult` |
-| 500 | `SCENARIO_STORAGE_ERROR` / `RUN_STORAGE_ERROR` / `SNAPSHOT_STORAGE_ERROR` / `INTERNAL_ERROR` | 存储失败或未预期错误 |
+| 500 | `SCENARIO_STORAGE_ERROR` / `RUN_STORAGE_ERROR` / `SNAPSHOT_STORAGE_ERROR` / `INTERNAL_ERROR` | 存储失败或未预期错误（含同步运行的仿真失败） |
+| 503 | `RUN_QUEUE_FULL` | 异步 `POST /sim-runs` 因有界执行器队列已满被拒绝；被拒绝的运行记录为 `FAILED` 并带拒绝原因 |
 
 #### 存储布局
 
@@ -352,8 +417,20 @@ py -3 -m pytest contracts/tests -q
 | 数据 | 配置 / 环境变量 | 默认值 | 布局 |
 | --- | --- | --- | --- |
 | 方案 | `sim.storage.scenario-dir` / `SIM_SCENARIO_DIR` | `./data/scenarios` | `<dir>/<scenarioId>.json`（格式化输出、原子写入） |
-| 运行 | `sim.storage.run-dir` / `SIM_RUN_DIR` | `./data/runs` | `<dir>/<runId>/run.json`（元数据 + 各 seed KPI + 聚合 + 事件日志引用）与 `<dir>/<runId>/events-<seed>.ndjson` |
+| 运行 | `sim.storage.run-dir` / `SIM_RUN_DIR` | `./data/runs` | `<dir>/<runId>/run.json`（元数据含 `status`/`error` + 各 seed KPI + 聚合 + 事件日志引用）与 `<dir>/<runId>/events-<seed>.ndjson`（运行完成时写入） |
 | 快照 | `sim.storage.snapshot-dir` / `SIM_SNAPSHOT_DIR` | `./data/snapshots` | `<dir>/<scenarioId>/<snapshotId>.json`（只创建、不修改） |
+
+其他运行时配置（`application.yml`，可用环境变量或测试属性覆盖）：
+
+| 配置项 | 属性 / 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| OpenAPI JSON | `springdoc.api-docs.path` | `/v3/api-docs` | OpenAPI 3 文档路径 |
+| Swagger UI | `springdoc.swagger-ui.path` | `/swagger-ui.html` | Swagger UI 入口（重定向到 `/swagger-ui/index.html`） |
+| 文档扫描包 | `springdoc.packages-to-scan` | `com.virtualpath.sim.api` | 纳入 `/v3/api-docs` 的控制器包 |
+| 异步核心线程数 | `sim.async.core-pool-size` / `SIM_ASYNC_CORE_POOL_SIZE` | `1` | 异步运行执行器核心线程数 |
+| 异步最大线程数 | `sim.async.max-pool-size` / `SIM_ASYNC_MAX_POOL_SIZE` | `2` | 异步运行执行器最大线程数 |
+| 异步队列容量 | `sim.async.queue-capacity` / `SIM_ASYNC_QUEUE_CAPACITY` | `4` | 有界队列；队列与线程均满时异步提交返回 `503 RUN_QUEUE_FULL` |
+| 异步关闭等待 | `sim.async.await-termination-seconds` / `SIM_ASYNC_AWAIT_TERMINATION_SECONDS` | `30` | `@PreDestroy` 关闭时为运行中/排队中异步运行保留的等待秒数 |
 
 严格 JSON 绑定：拒绝未知属性（`spring.jackson.deserialization.fail-on-unknown-properties: true`）；整数字段拒绝小数（`accept-float-as-int: false`）；带 Schema 默认值的可选字段（`rotY`、`scale`、`clearance`、`releaseAt`、`priority`、连接 `type`/`travelTime`、`warmup`、`detail`）在反序列化时归一并在序列化时显式输出；未提供的可选字段保持缺省（`non_null` 包含策略）。
 
@@ -370,18 +447,18 @@ virtual-path-sim/
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
-│   │   ├── api/            # System、Scenario、SimRun、Comparison、Snapshot 控制器；ApiError；ApiExceptionHandler
+│   │   ├── api/            # System、Scenario、SimRun、Comparison、Snapshot 控制器；OpenApiConfig；ApiError；ApiExceptionHandler
 │   │   ├── common/         # UtcClock（yyyy-MM-dd'T'HH:mm:ss.SSS'Z'）
 │   │   ├── des/            # DesKernel、DeterministicRng、DistributionSampler、SimEvent、SimEventJson、SimKpi、StationKpi、BottleneckRank、SimulationResult
-│   │   ├── run/            # SimRunService、ComparisonService、FileRunStore、KpiAggregator、运行/对比记录与异常
+│   │   ├── run/            # SimRunService、RunSimulator/DesRunSimulator、AsyncRunService、AsyncRunExecutor、EventLogFilter、EventLogStreamer、ComparisonService、FileRunStore、KpiAggregator、运行/对比记录与异常
 │   │   ├── scenario/       # Scenario v1 记录与分布类型、ScenarioStore、FileScenarioStore、异常
 │   │   ├── snapshot/       # SnapshotService、FileSnapshotStore、SnapshotRecord、异常
 │   │   └── validation/     # ScenarioValidator（17 条规则）、Obb（SAT 几何）、ValidationResult、Violation、Severity、summary
 │   ├── main/resources/application.yml
 │   └── test/java/com/virtualpath/sim/
-│       ├── api/            # SystemControllerTest、ScenarioControllerTest、SimRunControllerTest、SnapshotControllerTest
+│       ├── api/            # SystemControllerTest、ScenarioControllerTest、SimRunControllerTest、SnapshotControllerTest、SimRunEventsStreamTest、AsyncRunControllerTest、OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest、DesKernelTest、EventLogContractTest、DesPerformanceTest
-│       ├── run/            # FileRunStoreTest、KpiAggregatorTest、ComparisonServiceTest
+│       ├── run/            # FileRunStoreTest、FileRunStoreAsyncTest、KpiAggregatorTest、ComparisonServiceTest、EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest、FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
 │       ├── validation/     # ScenarioValidatorTest（覆盖全部 17 条规则）、ObbTest

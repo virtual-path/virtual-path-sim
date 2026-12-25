@@ -7,7 +7,7 @@ A **discrete-event simulation (DES) and deterministic rule validation** service 
 - **MES** (`virtual-path-mes`) AI orchestrator and scenario workbench call this service for validation, simulation and scenario comparison;
 - This service is **not coupled to MES transactional data** — it collaborates through the JSON Schemas under `contracts/` and a REST API.
 
-> Status: **M2 complete (`0.1.0-SNAPSHOT`)** — contract schemas v1, Scenario v1 domain model with strict JSON binding and file-backed store, deterministic rule validation engine (17 rule codes), DES kernel with deterministic keyed RNG and virtual-clock event scheduling, KPIs and NDJSON event log (SimEvent v1), synchronous run API, A/B/N-way comparison API, immutable scenario snapshots, and all remaining M2 rules are implemented and tested.
+> Status: **M2 complete (`0.1.0-SNAPSHOT`)** — contract schemas v1, Scenario v1 domain model with strict JSON binding and file-backed store, deterministic rule validation engine (17 rule codes), DES kernel with deterministic keyed RNG and virtual-clock event scheduling, KPIs and NDJSON event log (SimEvent v1), synchronous and opt-in asynchronous run API, filtered and gzip-compressed event streaming, A/B/N-way comparison API, immutable scenario snapshots, OpenAPI document (`/v3/api-docs`) and Swagger UI — all implemented and tested.
 
 ---
 
@@ -35,7 +35,8 @@ See [`contracts/README.md`](contracts/README.md) for fields, enums and versionin
 | **Deterministic rule validation** | Done | Pure rule engine with 17 rule codes (duplicate ids, route integrity, order products, connections & reachability, rotated-OBB footprint overlap & clearance, aisles, shift windows/breaks/overlap, distribution semantics, capacity vs. shift calendar, BOM presence, due-date reachability, product coverage). Canonically sorted `ValidationResult` v1; all three example scenarios validate with zero violations |
 | **DES kernel** | Done | Pure-Java virtual-clock event scheduler (priority queue with insertion-sequence tie-break), keyed deterministic RNG, jobs/orders/machines/buffers/shifts/failures, setup on product change, scrap, blocking & starvation, shift/break pausing, transport via direct edge or Dijkstra shortest path, all 7 distribution types. 50 stations × 500 orders × 8 h runs in well under 2 s single-threaded |
 | **KPIs & event log** | Done | Throughput, lead time (avg & P95), on-time rate, scrap, per-station state times/fractions, utilization, OEE (availability × performance × quality), bottleneck ranking, deterministic warnings; SimEvent v1 NDJSON logs with `minimal` / `standard` / `full` detail levels |
-| **Runs, comparisons & snapshots** | Done | Synchronous `/sim-runs` (rejects invalid scenarios with a full `ValidationResult`), NDJSON streaming `/sim-runs/{id}/events`, `/comparisons` with scalar KPI and per-station utilization deltas vs. the first run, immutable `/scenarios/{id}/snapshots` with SHA-256 content hash, timestamps and optional run KPI summaries |
+| **Runs, comparisons & snapshots** | Done | `/sim-runs` synchronous by default (rejects invalid scenarios with a full `ValidationResult`) or opt-in asynchronous (`async=true`: `202 QUEUED` → `RUNNING` → `COMPLETED`/`FAILED`, bounded executor, queue-full `503 RUN_QUEUE_FULL`); `/sim-runs/{id}/events` NDJSON streaming with `from`/`to`/`stationId`/`entityType`/`types`/`limit` filters and gzip; `/comparisons` with scalar KPI and per-station utilization deltas vs. the first run; immutable `/scenarios/{id}/snapshots` with SHA-256 content hash, timestamps and optional run KPI summaries |
+| **OpenAPI documentation** | Done | `springdoc-openapi-starter-webmvc-ui` 2.6.0 serves the OpenAPI 3 JSON document at `/v3/api-docs` (title `virtual-path-sim`, version `0.1.0`, every `/api/v1` path) and Swagger UI at `/swagger-ui.html`; `/actuator/health` remains available for probes |
 
 ### Rule codes (17)
 
@@ -175,26 +176,33 @@ Prerequisites: JDK 17, Maven 3.9+, Python 3.12 (for contract tests only).
 # 1) Run the service (default port 8090; SIM_PORT, SIM_SCENARIO_DIR, SIM_RUN_DIR, SIM_SNAPSHOT_DIR override the defaults)
 mvn spring-boot:run
 
-# 2) Health check
+# 2) Health check, OpenAPI document and Swagger UI
 curl http://localhost:8090/api/v1/health
 # {"status":"UP","service":"virtual-path-sim","version":"0.1.0","schemaVersion":"1.0"}
+curl http://localhost:8090/v3/api-docs          # OpenAPI 3 JSON (all /api/v1 paths; info.title=virtual-path-sim, info.version=0.1.0)
+# Swagger UI: http://localhost:8090/swagger-ui.html
 
 # 3) Store and validate the inspection line example
 curl -X POST http://localhost:8090/api/v1/scenarios -H "Content-Type: application/json" --data-binary "@contracts/examples/scenario-inspection-line.json"
 curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/validate
 # {"schemaVersion":"1.0","scenarioId":"scn_inspection_line","valid":true,"violations":[],"summary":{"errors":0,"warnings":0,"infos":0}}
 
-# 4) Simulate (runs all configured seeds synchronously; returns 201 with runId, per-seed kpis, aggregate and eventLogRefs)
+# 4) Simulate (synchronous by default: runs all configured seeds; 201 returns runId, per-seed kpis, aggregate and eventLogRefs)
 curl -X POST http://localhost:8090/api/v1/sim-runs -H "Content-Type: application/json" -d '{"scenarioId":"scn_inspection_line"}'
 curl http://localhost:8090/api/v1/sim-runs
 curl "http://localhost:8090/api/v1/sim-runs/<runId>/events?seed=1"   # NDJSON stream
+# 4b) Filtered + gzip-compressed event stream (from inclusive, to exclusive)
+curl --compressed -H "Accept-Encoding: gzip" "http://localhost:8090/api/v1/sim-runs/<runId>/events?seed=1&from=0&to=600&stationId=st_10&entityType=machine&types=machine.state&limit=20"
+# 4c) Opt-in asynchronous run: 202 Accepted with status QUEUED, then poll GET /api/v1/sim-runs/<runId> until COMPLETED
+curl -X POST "http://localhost:8090/api/v1/sim-runs?async=true" -H "Content-Type: application/json" -d '{"scenarioId":"scn_inspection_line"}'
+curl http://localhost:8090/api/v1/sim-runs/<runId>
 
 # 5) Snapshot the scenario with a run summary, then compare two runs against the first one
 curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots -H "Content-Type: application/json" -d '{"label":"baseline","runIds":["<runId>"]}'
 curl http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots
 curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: application/json" -d '{"runIds":["<runIdA>","<runIdB>"]}'
 
-# 6) Java build and tests (215 tests; includes the 50 stations x 500 orders x 8 h performance check)
+# 6) Java build and tests (246 tests; includes the 50 stations x 500 orders x 8 h performance check)
 mvn test
 
 # 7) Contract tests (JSON Schema + example fixtures, 43 tests)
@@ -214,10 +222,10 @@ py -3 -m pytest contracts/tests -q
 | GET | `/scenarios` | List summaries sorted by `scenarioId`: `{ "scenarioId", "name", "zones", "stations", "products", "orders" }` |
 | POST | `/scenarios/{scenarioId}/validate` | Validate a stored scenario → `ValidationResult` v1 (`200`); `404` when not stored |
 | POST | `/validate` | Validate a scenario sent in the body **without storing it** → `ValidationResult` v1 (`200`); `400` invalid payload |
-| POST | `/sim-runs` | Validate the stored scenario, simulate every seed and persist the run. `201` + run record + `Location`; `400` bad request; `404` unknown scenario; `422` scenario has error-severity rule violations (body carries details + the full `ValidationResult` in `validation`) |
-| GET | `/sim-runs` | List persisted run records, newest first (`createdAt` descending, then `runId` descending); optional `?scenarioId=` filter |
-| GET | `/sim-runs/{runId}` | One run record (`200`); `404` `RUN_NOT_FOUND` |
-| GET | `/sim-runs/{runId}/events?seed=<seed>` | Stream the NDJSON event log of one seed (`Content-Type: application/x-ndjson`); `seed` defaults to the first seed of the run; `404` `RUN_NOT_FOUND` / `RUN_SEED_NOT_FOUND` |
+| POST | `/sim-runs` | Validate the stored scenario, simulate every seed and persist the run. Synchronous by default: `201` + `COMPLETED` run record + `Location`. Opt-in async via query `?async=true` or body `"async": true`: `202` + `QUEUED` run record + `Location`, executed on the bounded background executor. Both modes: `400` bad request; `404` unknown scenario; `422` scenario has error-severity rule violations (body carries details + the full `ValidationResult` in `validation`); async queue full: `503` `RUN_QUEUE_FULL` |
+| GET | `/sim-runs` | List persisted run records, newest first (`createdAt` descending, then `runId` descending), including `QUEUED` / `RUNNING` / `FAILED` async runs; optional `?scenarioId=` filter |
+| GET | `/sim-runs/{runId}` | One run record (`200`) with its current `status`, KPIs/aggregate when `COMPLETED`, and `error` when `FAILED`; `404` `RUN_NOT_FOUND` |
+| GET | `/sim-runs/{runId}/events` | Stream the NDJSON event log of one seed (`Content-Type: application/x-ndjson`). Optional query params `seed`, `from`, `to`, `stationId`, `entityType`, `types`, `limit`; gzip when `Accept-Encoding: gzip`. `seed` defaults to the first seed of the run; `400` `INVALID_EVENT_FILTER` / `BAD_REQUEST`; `404` `RUN_NOT_FOUND` / `RUN_SEED_NOT_FOUND`; `409` `RUN_NOT_COMPLETED` while the run is `QUEUED`, `RUNNING` or `FAILED` |
 | POST | `/comparisons` | Compare ≥ 2 persisted runs against the first (baseline); `400` invalid/duplicate ids; `404` unknown run |
 | POST | `/scenarios/{scenarioId}/snapshots` | Take an immutable snapshot of the stored scenario. `201` + snapshot + `Location`; `404` unknown scenario/run; `400` run of another scenario |
 | GET | `/scenarios/{scenarioId}/snapshots` | List snapshots of the scenario, newest first (`createdAt` descending, then `snapshotId` descending); `404` unknown scenario |
@@ -225,19 +233,33 @@ py -3 -m pytest contracts/tests -q
 | GET | `/health` | Service status, version, contract version |
 | GET | `/meta` | Service metadata and contract versions |
 | GET | `/actuator/health` | Actuator health (including liveness / readiness probes) |
+| GET | `/v3/api-docs` | OpenAPI 3 JSON document (`info.title` = `virtual-path-sim`, `info.version` = `0.1.0`) listing every `/api/v1` path and schema; intended for MES gateway OpenAPI aggregation |
+| GET | `/swagger-ui.html` | Swagger UI (redirects to `/swagger-ui/index.html`); its configuration is served at `/v3/api-docs/swagger-config` |
 
 #### Simulation runs
 
 `POST /api/v1/sim-runs` request body (unknown properties are rejected):
 
 ```json
-{ "scenarioId": "scn_inspection_line", "seeds": [1, 2], "detail": "standard" }
+{ "scenarioId": "scn_inspection_line", "seeds": [1, 2], "detail": "standard", "async": false }
 ```
 
 - `scenarioId` (required): stored scenario; validated with the rule engine first. **Any error-severity violation rejects the run** with `422 SCENARIO_INVALID`; warnings and infos do not block a run.
 - `seeds` (optional): non-empty, unique, non-negative integers; defaults to `scenario.simulation.seeds`.
 - `detail` (optional): `minimal` | `standard` | `full`; defaults to `scenario.simulation.detail`.
-- Execution is synchronous; `status` is `COMPLETED`.
+- `async` (optional, default `false`): opt-in asynchronous execution. Can also be supplied as the query parameter `?async=true|false`; when both are present **the query parameter takes precedence** over the body field. Validation (`404` scenario, `422` rule violations, `400` seeds/body) always happens synchronously at submission, before anything is queued.
+
+**Synchronous mode (default, `async=false`)**: the kernel runs every seed before the response; `201 Created` with `status: "COMPLETED"` and a `Location: /api/v1/sim-runs/{runId}` header. Existing behaviour is unchanged.
+
+**Asynchronous mode (`async=true`)**:
+
+1. The run is validated exactly like a synchronous run, then persisted as `QUEUED` (without event logs) and the response is `202 Accepted` with `Location: /api/v1/sim-runs/{runId}` and the `SimRunRecord` in status `QUEUED` (`kpis: []`, `eventLogRefs: []`, no `aggregate`, no `error`).
+2. The run is handed to a bounded `ThreadPoolTaskExecutor` (`sim.async.core-pool-size` default `1`, `sim.async.max-pool-size` default `2`, `sim.async.queue-capacity` default `4`, `sim.async.await-termination-seconds` default `30`, shut down via `@PreDestroy`). A worker updates the persisted record to `RUNNING`, simulates every seed and finally publishes `events-<seed>.ndjson` plus the `COMPLETED` record (or `FAILED` with `error`).
+3. `GET /api/v1/sim-runs/{runId}` returns the current status at any time: `QUEUED` → `RUNNING` → `COMPLETED` (KPIs, aggregate and `eventLogRefs` present) or `FAILED` (`error` holds the failure message, truncated to 1000 characters; `kpis`/`eventLogRefs` stay empty and `aggregate` is omitted).
+4. `GET /api/v1/sim-runs/{runId}/events` returns `409 RUN_NOT_COMPLETED` while the run is `QUEUED`, `RUNNING` or `FAILED`; event logs exist only once the run is `COMPLETED`.
+5. **Queue full**: when all worker threads are busy and the queue is full, submission is rejected with `503 RUN_QUEUE_FULL` (`error: "RUN_QUEUE_FULL"`, message names the rejected `runId`); the rejected run is still recorded as `FAILED` with `error: "Async run was rejected because the background executor queue is full."` (no event logs).
+6. **Restart recovery**: a record found on disk as `QUEUED` or `RUNNING` during startup cannot resume and is marked `FAILED` with `error: "Interrupted by service restart before completion."`.
+7. Status records are additive to the `SimRunRecord` schema: `status` now takes `QUEUED` | `RUNNING` | `COMPLETED` | `FAILED` and `error` (optional, omitted unless failed) carries the failure reason. Synchronous runs and all pre-existing run files keep `COMPLETED` with no `error`.
 
 `201 Created` response (`SimRunRecord`, also persisted as `<run-dir>/<runId>/run.json` and returned by `GET /sim-runs/{runId}`):
 
@@ -266,7 +288,47 @@ py -3 -m pytest contracts/tests -q
 }
 ```
 
-`GET /api/v1/sim-runs/{runId}/events?seed=<seed>` streams the file `<run-dir>/<runId>/events-<seed>.ndjson` as `application/x-ndjson;charset=UTF-8`; every line is one SimEvent v1 object and the number of lines equals `eventCount` of the seed's KPI and `events` of its `eventLogRef`. Unknown runs or seeds return the uniform JSON error body with `404`.
+`GET /api/v1/sim-runs/{runId}/events` streams the file `<run-dir>/<runId>/events-<seed>.ndjson` as `application/x-ndjson;charset=UTF-8`; every line is one SimEvent v1 object and, without filters, the number of lines equals `eventCount` of the seed's KPI and `events` of its `eventLogRef`. Unknown runs or seeds return the uniform JSON error body with `404`; non-`COMPLETED` runs return `409 RUN_NOT_COMPLETED`.
+
+`202 Accepted` response for `async=true` (the `QUEUED` record; `GET /sim-runs/{runId}` shows the same shape with `RUNNING`, then `COMPLETED` with the same fields as the synchronous example above, or `FAILED` with `error`):
+
+```json
+{
+  "runId": "run_5f0c2a91d4b8e6a1",
+  "scenarioId": "scn_inspection_line",
+  "status": "QUEUED",
+  "createdAt": "2026-12-25T13:04:05.123Z",
+  "detail": "standard",
+  "seeds": [1, 2, 3],
+  "kpis": [],
+  "eventLogRefs": []
+}
+```
+
+##### Event stream filtering & compression
+
+All query parameters are optional and combined with **AND**; without any of them the log is copied byte-identically.
+
+| Query param | Type | Semantics |
+| --- | --- | --- |
+| `seed` | integer | Seed whose log is streamed; defaults to the first seed of the run; a seed not in the run returns `404 RUN_SEED_NOT_FOUND` |
+| `from` | number (seconds) | Inclusive lower bound: keep events with `t >= from` |
+| `to` | number (seconds) | Exclusive upper bound: keep events with `t < to`; `from == to` yields an empty body |
+| `stationId` | string | Keep events whose `stationId` equals the value, **or** whose `entityId` equals the value (e.g. `machine.state`, where `entityId` is the station id and `stationId` is absent), **or** buffer events whose `entityId` starts with `<stationId>.` (e.g. `st_10.in`, `st_10.out`) |
+| `entityType` | enum | One of `job`, `machine`, `buffer`, `order`, `shift` |
+| `types` | comma-separated list | Subset of `job.arrive`, `job.start`, `job.finish`, `machine.state`, `buffer.push`, `buffer.pop`, `order.done`, `shift.change` (whitespace trimmed, duplicates ignored, order irrelevant) |
+| `limit` | integer ≥ 0 | Maximum number of **matching** lines to emit; `0` yields an empty body; reading stops as soon as the limit is reached |
+
+- Filtered responses are produced line by line from the file (no full-log load into memory) and each emitted line is the original NDJSON line followed by `\n`; an empty result is a `200` with a zero-length body.
+- Invalid values return `400 INVALID_EVENT_FILTER`: `from > to`, non-finite `from`/`to`, blank `stationId`, unknown `entityType`, unknown/empty `types` (or empty list entries), negative `limit`. Non-numeric `from`/`to`/`limit` keep `400 BAD_REQUEST`. Check order: unknown run (`404 RUN_NOT_FOUND`) → not completed (`409 RUN_NOT_COMPLETED`) → filter validity (`400`) → seed membership (`404 RUN_SEED_NOT_FOUND`).
+- **gzip**: when the request carries `Accept-Encoding: gzip` (or `x-gzip`, or `*`; `gzip;q=0` disables compression even with `*`) the response carries `Content-Encoding: gzip` and `Vary: Accept-Encoding` with a gzip-compressed NDJSON body (`Content-Type` stays `application/x-ndjson;charset=UTF-8`). It works for the whole log, filtered logs and empty logs alike; without the header the body is uncompressed. Example: `curl --compressed -H "Accept-Encoding: gzip" ".../events?seed=1&from=0&to=600&stationId=st_10&types=machine.state&limit=20"`.
+
+#### OpenAPI documentation
+
+- Generated by `springdoc-openapi-starter-webmvc-ui` **2.6.0** (compatible with Spring Boot 3.3.13) and configured in `application.yml` (`springdoc.api-docs.path=/v3/api-docs`, `springdoc.swagger-ui.path=/swagger-ui.html`, `springdoc.packages-to-scan=com.virtualpath.sim.api`).
+- `GET /v3/api-docs` returns the OpenAPI 3 JSON document: `info.title` = `virtual-path-sim`, `info.version` = `0.1.0`, and `paths` lists every `/api/v1` endpoint (`/scenarios`, `/scenarios/{scenarioId}`, `/scenarios/{scenarioId}/validate`, `/validate`, `/sim-runs`, `/sim-runs/{runId}`, `/sim-runs/{runId}/events`, `/comparisons`, `/scenarios/{scenarioId}/snapshots`, `/scenarios/{scenarioId}/snapshots/{snapshotId}`, `/health`, `/meta`), including the event filter query parameters and the `async` flag (query parameter and `SimRunRequest.async`).
+- `GET /swagger-ui.html` redirects to `/swagger-ui/index.html` (Swagger UI, configuration at `/v3/api-docs/swagger-config`).
+- `/actuator/health` and `/api/v1/health` remain available unchanged; actuator endpoints are not part of the generated API document.
 
 #### Comparisons
 
@@ -329,9 +391,10 @@ All errors share one JSON shape (optional fields are omitted when absent):
 | --- | --- | --- |
 | 400 | `VALIDATION_FAILED` | Bean Validation rejected the request payload (scenario, run request, comparison or snapshot) |
 | 400 | `MALFORMED_JSON` | Body missing/malformed, unknown property, unknown/missing `dist`, wrong value type or invalid enum |
-| 400 | `BAD_REQUEST` | Request parameter could not be converted (e.g. non-numeric `seed`) |
+| 400 | `BAD_REQUEST` | Request parameter could not be converted (e.g. non-numeric `seed`, `from`, `to` or `limit`) |
+| 400 | `INVALID_EVENT_FILTER` | Event stream filter parameter is semantically invalid: `from > to`, non-finite `from`/`to`, blank `stationId`, unknown `entityType`, unknown/empty `types`, negative `limit` |
 | 400 | `SCENARIO_ID_MISMATCH` | `PUT /scenarios` body `scenarioId` differs from the path |
-| 400 | `INVALID_RUN_REQUEST` | `POST /sim-runs` with duplicate seeds |
+| 400 | `INVALID_RUN_REQUEST` | `POST /sim-runs` with duplicate seeds (sync or async) |
 | 400 | `INVALID_COMPARISON_REQUEST` | `POST /comparisons` with duplicate run ids |
 | 400 | `INVALID_SNAPSHOT_REQUEST` | Snapshot references a run of another scenario |
 | 404 | `SCENARIO_NOT_FOUND` | Scenario id not stored |
@@ -341,9 +404,11 @@ All errors share one JSON shape (optional fields are omitted when absent):
 | 404 | `NOT_FOUND` | Unknown endpoint |
 | 405 | `METHOD_NOT_ALLOWED` | Method not supported on the path |
 | 409 | `SCENARIO_ALREADY_EXISTS` | `POST /scenarios` with an existing `scenarioId` |
+| 409 | `RUN_NOT_COMPLETED` | `GET /sim-runs/{runId}/events` for a run whose status is `QUEUED`, `RUNNING` or `FAILED` (event logs exist only for `COMPLETED` runs) |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Request `Content-Type` is not JSON |
 | 422 | `SCENARIO_INVALID` | `POST /sim-runs` on a scenario with error-severity rule violations; `details` lists `CODE: message` and `validation` embeds the full `ValidationResult` |
-| 500 | `SCENARIO_STORAGE_ERROR` / `RUN_STORAGE_ERROR` / `SNAPSHOT_STORAGE_ERROR` / `INTERNAL_ERROR` | Storage failure or unexpected error |
+| 500 | `SCENARIO_STORAGE_ERROR` / `RUN_STORAGE_ERROR` / `SNAPSHOT_STORAGE_ERROR` / `INTERNAL_ERROR` | Storage failure or unexpected error (including a synchronous run whose simulation fails) |
+| 503 | `RUN_QUEUE_FULL` | Async `POST /sim-runs` rejected because the bounded executor queue is full; the rejected run is recorded as `FAILED` with the rejection reason |
 
 #### Storage layout
 
@@ -352,8 +417,20 @@ All directories are ignored by git (`data/`), created on first write and reloade
 | Data | Property / env | Default | Layout |
 | --- | --- | --- | --- |
 | Scenarios | `sim.storage.scenario-dir` / `SIM_SCENARIO_DIR` | `./data/scenarios` | `<dir>/<scenarioId>.json` (pretty-printed, atomic write) |
-| Runs | `sim.storage.run-dir` / `SIM_RUN_DIR` | `./data/runs` | `<dir>/<runId>/run.json` (metadata + per-seed KPIs + aggregate + event refs) and `<dir>/<runId>/events-<seed>.ndjson` |
+| Runs | `sim.storage.run-dir` / `SIM_RUN_DIR` | `./data/runs` | `<dir>/<runId>/run.json` (metadata incl. `status`/`error`, per-seed KPIs, aggregate, event refs) and `<dir>/<runId>/events-<seed>.ndjson` (written when the run completes) |
 | Snapshots | `sim.storage.snapshot-dir` / `SIM_SNAPSHOT_DIR` | `./data/snapshots` | `<dir>/<scenarioId>/<snapshotId>.json` (created once, never modified) |
+
+Other runtime settings (`application.yml`, overridable by environment variable or test properties):
+
+| Setting | Property / env | Default | Meaning |
+| --- | --- | --- | --- |
+| OpenAPI JSON | `springdoc.api-docs.path` | `/v3/api-docs` | OpenAPI 3 document path |
+| Swagger UI | `springdoc.swagger-ui.path` | `/swagger-ui.html` | Swagger UI entry point (redirects to `/swagger-ui/index.html`) |
+| Documented packages | `springdoc.packages-to-scan` | `com.virtualpath.sim.api` | Controllers included in `/v3/api-docs` |
+| Async core threads | `sim.async.core-pool-size` / `SIM_ASYNC_CORE_POOL_SIZE` | `1` | Core worker threads of the async run executor |
+| Async max threads | `sim.async.max-pool-size` / `SIM_ASYNC_MAX_POOL_SIZE` | `2` | Maximum worker threads of the async run executor |
+| Async queue capacity | `sim.async.queue-capacity` / `SIM_ASYNC_QUEUE_CAPACITY` | `4` | Bounded queue; when full and all workers are busy, async submissions get `503 RUN_QUEUE_FULL` |
+| Async shutdown wait | `sim.async.await-termination-seconds` / `SIM_ASYNC_AWAIT_TERMINATION_SECONDS` | `30` | Grace period for running/queued async runs during `@PreDestroy` shutdown |
 
 Strict JSON binding: unknown properties are rejected (`spring.jackson.deserialization.fail-on-unknown-properties: true`), floats are rejected for integer fields (`accept-float-as-int: false`), optional fields with schema defaults (`rotY`, `scale`, `clearance`, `releaseAt`, `priority`, connection `type`/`travelTime`, `warmup`, `detail`) are normalised on deserialization and serialized explicitly; absent optional fields stay absent (`non_null` inclusion).
 
@@ -370,18 +447,18 @@ virtual-path-sim/
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
-│   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot controllers; ApiError; ApiExceptionHandler
+│   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot controllers; OpenApiConfig; ApiError; ApiExceptionHandler
 │   │   ├── common/         # UtcClock (yyyy-MM-dd'T'HH:mm:ss.SSS'Z')
 │   │   ├── des/            # DesKernel, DeterministicRng, DistributionSampler, SimEvent, SimEventJson, SimKpi, StationKpi, BottleneckRank, SimulationResult
-│   │   ├── run/            # SimRunService, ComparisonService, FileRunStore, KpiAggregator, run/comparison records, exceptions
+│   │   ├── run/            # SimRunService, RunSimulator/DesRunSimulator, AsyncRunService, AsyncRunExecutor, EventLogFilter, EventLogStreamer, ComparisonService, FileRunStore, KpiAggregator, run/comparison records, exceptions
 │   │   ├── scenario/       # Scenario v1 records + distributions, ScenarioStore, FileScenarioStore, exceptions
 │   │   ├── snapshot/       # SnapshotService, FileSnapshotStore, SnapshotRecord, exceptions
 │   │   └── validation/     # ScenarioValidator (17 rules), Obb (SAT geometry), ValidationResult, Violation, Severity, summary
 │   ├── main/resources/application.yml
 │   └── test/java/com/virtualpath/sim/
-│       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest
+│       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest, SimRunEventsStreamTest, AsyncRunControllerTest, OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest, DesKernelTest, EventLogContractTest, DesPerformanceTest
-│       ├── run/            # FileRunStoreTest, KpiAggregatorTest, ComparisonServiceTest
+│       ├── run/            # FileRunStoreTest, FileRunStoreAsyncTest, KpiAggregatorTest, ComparisonServiceTest, EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest, FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
 │       ├── validation/     # ScenarioValidatorTest (all 17 rules), ObbTest
