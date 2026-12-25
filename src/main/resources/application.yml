@@ -1,0 +1,22 @@
+server:
+  port: ${SIM_PORT:8090}
+
+spring:
+  application:
+    name: virtual-path-sim
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+info:
+  app:
+    name: virtual-path-sim
+    version: 0.1.0
+    contract-version: "1.0"

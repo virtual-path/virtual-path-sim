@@ -1,0 +1,61 @@
+# ========================================
+# Virtual Path Sim - Git Ignore Configuration
+# ========================================
+
+# ==================== Maven / Java ====================
+target/
+*.class
+*.jar
+*.war
+*.ear
+
+# ==================== IDE ====================
+.idea/
+*.iml
+.vscode/
+.vs/
+*.swp
+*.swo
+*~
+.classpath
+.project
+.settings/
+
+# ==================== OS ====================
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+
+# ==================== Logs & Runtime ====================
+logs/
+*.log
+*.pid
+
+# ==================== Temp ====================
+tmp/
+temp/
+*.tmp
+*.original
+
+# ==================== Build ====================
+dist/
+build/
+out/
+
+# ==================== Node.js ====================
+node_modules/
+npm-debug.log*
+
+# ==================== Environment ====================
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ==================== Tests & Coverage ====================
+coverage/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+__pycache__/
+*.pyc
