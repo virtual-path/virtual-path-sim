@@ -11,8 +11,7 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Service metadata endpoints.
  *
- * <p>The scenario store, validation and DES run APIs are introduced by milestone
- * M2 on top of this skeleton.</p>
+ * <p>Scenario storage and rule validation endpoints live in {@link ScenarioController}.</p>
  */
 @RestController
 @RequestMapping("/api/v1")

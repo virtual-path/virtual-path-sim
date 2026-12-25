@@ -4,6 +4,15 @@ server:
 spring:
   application:
     name: virtual-path-sim
+  jackson:
+    default-property-inclusion: non_null
+    deserialization:
+      fail-on-unknown-properties: true
+      accept-float-as-int: false
+
+sim:
+  storage:
+    scenario-dir: ${SIM_SCENARIO_DIR:./data/scenarios}
 
 management:
   endpoints:

@@ -31,6 +31,9 @@ logs/
 *.log
 *.pid
 
+# Local scenario store (sim.storage.scenario-dir default)
+data/
+
 # ==================== Temp ====================
 tmp/
 temp/
