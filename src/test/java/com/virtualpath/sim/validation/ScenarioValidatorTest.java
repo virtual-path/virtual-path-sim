@@ -1,13 +1,17 @@
 package com.virtualpath.sim.validation;
 
 import static com.virtualpath.sim.validation.ScenarioValidator.AISLE_WIDTH_BELOW_MIN;
+import static com.virtualpath.sim.validation.ScenarioValidator.CAPACITY_INSUFFICIENT;
 import static com.virtualpath.sim.validation.ScenarioValidator.CONNECTION_UNREACHABLE;
 import static com.virtualpath.sim.validation.ScenarioValidator.CONNECTION_UNKNOWN_STATION;
 import static com.virtualpath.sim.validation.ScenarioValidator.DISTRIBUTION_INVALID;
 import static com.virtualpath.sim.validation.ScenarioValidator.DUPLICATE_ID;
 import static com.virtualpath.sim.validation.ScenarioValidator.LAYOUT_CLEARANCE_VIOLATION;
 import static com.virtualpath.sim.validation.ScenarioValidator.LAYOUT_FOOTPRINT_OVERLAP;
+import static com.virtualpath.sim.validation.ScenarioValidator.ORDER_DUE_DATE_UNREACHABLE;
 import static com.virtualpath.sim.validation.ScenarioValidator.ORDER_UNKNOWN_PRODUCT;
+import static com.virtualpath.sim.validation.ScenarioValidator.PRODUCT_BOM_MISSING;
+import static com.virtualpath.sim.validation.ScenarioValidator.PRODUCT_WITHOUT_ORDERS;
 import static com.virtualpath.sim.validation.ScenarioValidator.ROUTE_REPEATED_STATION;
 import static com.virtualpath.sim.validation.ScenarioValidator.ROUTE_UNKNOWN_STATION;
 import static com.virtualpath.sim.validation.ScenarioValidator.SHIFT_BREAK_INVALID;
@@ -112,8 +116,8 @@ class ScenarioValidatorTest {
                       }]
                     }]
                   }],
-                  "products": [{ "id": "p_1", "route": ["st_1"] }],
-                  "orders": [],
+                  "products": [{ "id": "p_1", "route": ["st_1"], "bom": ["mat_1"] }],
+                  "orders": [{ "id": "wo_1", "productId": "p_1", "qty": 1 }],
                   "shifts": [{ "start": 0, "end": 100 }],
                   "simulation": { "horizon": 100, "seeds": [1] }
                 }
@@ -524,13 +528,237 @@ class ScenarioValidatorTest {
     @Test
     void breakAtShiftBoundariesIsValid() {
         ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
-        ObjectNode shiftBreak = (ObjectNode) ScenarioTestFiles.shift(node, "shift_day").withArray("breaks").get(0);
-        shiftBreak.put("start", 0);
-        shiftBreak.put("end", 28800);
+        // Breaks touching the shift start and the shift end are legal. Slivers keep the shift
+        // calendar large enough for CAPACITY_INSUFFICIENT, which is checked separately.
+        ArrayNode breaks = ScenarioTestFiles.shift(node, "shift_day").putArray("breaks");
+        breaks.add(ScenarioTestFiles.json("{ \"start\": 0, \"end\": 60 }"));
+        breaks.add(ScenarioTestFiles.json("{ \"start\": 28740, \"end\": 28800 }"));
 
         ValidationResult result = validate(node);
 
         assertTrue(result.valid(), () -> "expected valid but got " + result.violations());
+    }
+
+    // ------------------------------------------------------------------ capacity
+
+    @Test
+    void detectsCapacityInsufficient() {
+        // Palletizing loads: st_10 = 120 * 6 = 720 s, st_20 = 120 * (14+16+22)/3 = 2080 s,
+        // st_30 = 120 * (20+24+30)/3 = 2960 s, st_40 = 120 * 8 = 960 s.
+        // A 2500 s horizon leaves 2500 s of shift time, so only st_30 is overloaded.
+        ObjectNode node = ScenarioTestFiles.example("scenario-palletizing.json");
+        ObjectNode simulation = (ObjectNode) node.get("simulation");
+        simulation.put("horizon", 2500);
+        simulation.put("warmup", 0);
+        ObjectNode shift = ScenarioTestFiles.shift(node, "shift_day");
+        shift.put("end", 2500);
+        shift.putArray("breaks");
+
+        ValidationResult result = validate(node);
+
+        Violation violation = onlyViolation(result, CAPACITY_INSUFFICIENT);
+        assertEquals(List.of("st_30"), violation.entityIds());
+        assertEquals("Station st_30 requires 2960 s of processing for routed orders but only 2500 s "
+                + "of shift time are available within the 2500 s horizon.", violation.message());
+        assertTrue(violation.fixHint().contains("st_30"));
+    }
+
+    @Test
+    void capacityUsesShiftTimeMinusBreaksClippedToHorizon() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-palletizing.json");
+        ObjectNode simulation = (ObjectNode) node.get("simulation");
+        simulation.put("horizon", 2500);
+        simulation.put("warmup", 0);
+        ObjectNode shift = ScenarioTestFiles.shift(node, "shift_day");
+        shift.put("end", 2500);
+        shift.putArray("breaks").add(ScenarioTestFiles.json("{ \"start\": 0, \"end\": 100 }"));
+
+        // available = 2500 - 100 = 2400 s < 2960 s load of st_30 (st_20 needs 2080 s <= 2400 s)
+        ValidationResult result = validate(node);
+        Violation violation = onlyViolation(result, CAPACITY_INSUFFICIENT);
+        assertEquals(List.of("st_30"), violation.entityIds());
+        assertTrue(violation.message().contains("only 2400 s of shift time"), violation.message());
+
+        // 50 units: st_20 load = 866.67 s <= 1000 s, st_30 load = 1233.33 s > 1000 s available
+        ObjectNode small = ScenarioTestFiles.example("scenario-palletizing.json");
+        ((ObjectNode) small.get("simulation")).put("horizon", 1000);
+        ((ObjectNode) small.get("simulation")).put("warmup", 0);
+        ObjectNode smallShift = ScenarioTestFiles.shift(small, "shift_day");
+        smallShift.put("end", 1000);
+        smallShift.putArray("breaks");
+        ArrayNode orders = small.putArray("orders");
+        orders.add(ScenarioTestFiles.json("{ 'id': 'wo_101', 'productId': 'p_CARTON', 'qty': 50, 'releaseAt': 0 }"
+                .replace('\'', '"')));
+
+        ValidationResult single = validate(small);
+        Violation st30 = onlyViolation(single, CAPACITY_INSUFFICIENT);
+        assertEquals(List.of("st_30"), st30.entityIds());
+        assertTrue(st30.message().contains("1233.33 s"), st30.message());
+    }
+
+    @Test
+    void capacityLoadsLognormalMeanCorrectly() {
+        // Machining st_10: lognormal(mu=4.1, sigma=0.15) mean = exp(4.1 + 0.15^2 / 2)
+        // = exp(4.11125) = 61.0229...; 300 units -> 18306.88 s.
+        // Keep only shift_a (0..14400) so 14400 s are available.
+        ObjectNode node = ScenarioTestFiles.example("scenario-machining.json");
+        ArrayNode shifts = node.putArray("shifts");
+        shifts.add(ScenarioTestFiles.json("{ 'id': 'shift_a', 'start': 0, 'end': 14400 }".replace('\'', '"')));
+        // available 14400 < 18306.88 (st_10) and < 20000 (st_20, triangular mean 200/3 * 300)
+        ValidationResult result = validate(node);
+        List<Violation> capacity = result.violations().stream()
+                .filter(v -> v.code().equals(CAPACITY_INSUFFICIENT)).toList();
+        assertEquals(2, capacity.size(), () -> "violations: " + result.violations());
+        assertEquals(List.of("st_10"), capacity.get(0).entityIds());
+        assertEquals("Station st_10 requires 18306.88 s of processing for routed orders but only 14400 s "
+                + "of shift time are available within the 28800 s horizon.", capacity.get(0).message());
+        assertEquals(List.of("st_20"), capacity.get(1).entityIds());
+        assertTrue(capacity.get(1).message().contains("20000 s"), capacity.get(1).message());
+    }
+
+    @Test
+    void capacityIsSkippedWhenShiftCalendarIsStructurallyInvalid() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
+        ScenarioTestFiles.shift(node, "shift_day").put("end", 28800);
+        ScenarioTestFiles.shift(node, "shift_day").put("start", 28800);
+        ScenarioTestFiles.shift(node, "shift_day").putArray("breaks");
+
+        ValidationResult result = validate(node);
+
+        Violation violation = onlyViolation(result, SHIFT_WINDOW_INVALID);
+        assertEquals(List.of("shift_day"), violation.entityIds());
+    }
+
+    // ------------------------------------------------------------------ BOM, due dates, product coverage
+
+    @Test
+    void warnsWhenProductBomIsMissingOrEmpty() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
+        ScenarioTestFiles.product(node, "p_A").remove("bom");
+
+        ValidationResult result = validate(node);
+
+        assertTrue(result.valid(), "missing BOM is only a warning");
+        assertEquals(1, result.violations().size());
+        Violation violation = result.violations().get(0);
+        assertEquals(PRODUCT_BOM_MISSING, violation.code());
+        assertEquals(Severity.warning, violation.severity());
+        assertEquals(List.of("p_A"), violation.entityIds());
+        assertTrue(violation.message().contains("p_A"));
+        assertNotNull(violation.fixHint());
+        assertEquals(new ValidationSummary(0, 1, 0), result.summary());
+
+        // explicit empty bom triggers the same warning
+        ScenarioTestFiles.product(node, "p_A").putArray("bom");
+        ValidationResult empty = validate(node);
+        assertEquals(PRODUCT_BOM_MISSING, empty.violations().get(0).code());
+        assertEquals(Severity.warning, empty.violations().get(0).severity());
+    }
+
+    @Test
+    void warnsWhenOrderDueDateIsUnreachable() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
+        // p_A cycle mean sum = 8 + (5+6+9)/3 + (4+5+7)/3 + 12 = 32 s/unit.
+        // wo_001: releaseAt 0 + 120 * 32 = 3840 s > dueAt 3000 s.
+        // wo_002: releaseAt 12000 + 80 * 32 = 14560 s <= dueAt 28800 s.
+        ScenarioTestFiles.order(node, "wo_001").put("dueAt", 3000);
+
+        ValidationResult result = validate(node);
+
+        assertTrue(result.valid(), "unreachable due date is only a warning");
+        assertEquals(1, result.violations().size());
+        Violation violation = result.violations().get(0);
+        assertEquals(ORDER_DUE_DATE_UNREACHABLE, violation.code());
+        assertEquals(Severity.warning, violation.severity());
+        assertEquals(List.of("wo_001"), violation.entityIds());
+        assertEquals("Order wo_001 earliest estimated completion is 3840 s (releaseAt 0 s + 120 x 32 s) "
+                + "which exceeds dueAt 3000 s.", violation.message());
+        assertNotNull(violation.fixHint());
+        assertEquals(new ValidationSummary(0, 1, 0), result.summary());
+    }
+
+    @Test
+    void dueDateEqualToEstimatedCompletionIsReachable() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
+        ScenarioTestFiles.order(node, "wo_001").put("dueAt", 3840);
+
+        ValidationResult result = validate(node);
+
+        assertTrue(result.valid(), () -> "expected valid but got " + result.violations());
+        assertTrue(result.violations().isEmpty());
+    }
+
+    @Test
+    void dueDateWarningOnlyForOrdersWithAnUnreachableDueAt() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-inspection-line.json");
+        ScenarioTestFiles.order(node, "wo_001").remove("dueAt");
+        ScenarioTestFiles.order(node, "wo_002").put("dueAt", 1);
+
+        ValidationResult result = validate(node);
+
+        assertTrue(result.valid());
+        assertEquals(1, result.violations().size());
+        Violation violation = result.violations().get(0);
+        assertEquals(ORDER_DUE_DATE_UNREACHABLE, violation.code());
+        assertEquals(Severity.warning, violation.severity());
+        assertEquals(List.of("wo_002"), violation.entityIds());
+        assertEquals("Order wo_002 earliest estimated completion is 14560 s (releaseAt 12000 s + 80 x 32 s) "
+                + "which exceeds dueAt 1 s.", violation.message());
+        assertEquals(new ValidationSummary(0, 1, 0), result.summary());
+    }
+
+    @Test
+    void reportsProductWithoutOrdersAsInfo() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-machining.json");
+        // drop all orders of p_FLANGE -> wo_202 removed
+        ArrayNode orders = node.withArray("orders");
+        for (int i = orders.size() - 1; i >= 0; i--) {
+            if ("wo_202".equals(orders.get(i).path("id").asText())) {
+                orders.remove(i);
+            }
+        }
+
+        ValidationResult result = validate(node);
+
+        assertTrue(result.valid(), "unused product is only an info");
+        assertEquals(1, result.violations().size());
+        Violation violation = result.violations().get(0);
+        assertEquals(PRODUCT_WITHOUT_ORDERS, violation.code());
+        assertEquals(Severity.info, violation.severity());
+        assertEquals(List.of("p_FLANGE"), violation.entityIds());
+        assertTrue(violation.message().contains("p_FLANGE"));
+        assertNotNull(violation.fixHint());
+        assertEquals(new ValidationSummary(0, 0, 1), result.summary());
+    }
+
+    @Test
+    void newRulesCombineWithExistingRulesAndKeepCanonicalOrdering() {
+        ObjectNode node = ScenarioTestFiles.example("scenario-palletizing.json");
+        // capacity error (st_30) + due date warning (wo_101) + bom warning (p_CARTON) + unused product (p_B)
+        ObjectNode simulation = (ObjectNode) node.get("simulation");
+        simulation.put("horizon", 2500);
+        simulation.put("warmup", 0);
+        ObjectNode shift = ScenarioTestFiles.shift(node, "shift_day");
+        shift.put("end", 2500);
+        shift.putArray("breaks");
+        ScenarioTestFiles.order(node, "wo_101").put("dueAt", 10);
+        ScenarioTestFiles.product(node, "p_CARTON").remove("bom");
+        node.withArray("products").add(ScenarioTestFiles.json(
+                "{ \"id\": \"p_B\", \"route\": [\"st_10\"], \"bom\": [\"mat_1\"] }"));
+
+        ValidationResult result = validate(node);
+
+        assertFalse(result.valid());
+        assertEquals(List.of(
+                CAPACITY_INSUFFICIENT,
+                ORDER_DUE_DATE_UNREACHABLE,
+                PRODUCT_BOM_MISSING,
+                PRODUCT_WITHOUT_ORDERS), codes(result));
+        assertEquals(new ValidationSummary(1, 2, 1), result.summary());
+        assertEquals(List.of("st_30"), result.violations().get(0).entityIds());
+        assertEquals(List.of("wo_101"), result.violations().get(1).entityIds());
+        assertEquals(List.of("p_CARTON"), result.violations().get(2).entityIds());
+        assertEquals(List.of("p_B"), result.violations().get(3).entityIds());
     }
 
     @Test

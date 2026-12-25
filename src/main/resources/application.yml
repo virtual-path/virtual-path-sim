@@ -13,6 +13,8 @@ spring:
 sim:
   storage:
     scenario-dir: ${SIM_SCENARIO_DIR:./data/scenarios}
+    run-dir: ${SIM_RUN_DIR:./data/runs}
+    snapshot-dir: ${SIM_SNAPSHOT_DIR:./data/snapshots}
 
 management:
   endpoints:

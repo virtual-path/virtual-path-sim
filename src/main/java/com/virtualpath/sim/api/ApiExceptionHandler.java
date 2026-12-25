@@ -21,10 +21,19 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
+import com.virtualpath.sim.run.ComparisonRequestException;
+import com.virtualpath.sim.run.RunNotFoundException;
+import com.virtualpath.sim.run.RunRequestException;
+import com.virtualpath.sim.run.RunSeedNotFoundException;
+import com.virtualpath.sim.run.RunStorageException;
+import com.virtualpath.sim.run.ScenarioInvalidException;
 import com.virtualpath.sim.scenario.ScenarioAlreadyExistsException;
 import com.virtualpath.sim.scenario.ScenarioIdMismatchException;
 import com.virtualpath.sim.scenario.ScenarioNotFoundException;
 import com.virtualpath.sim.scenario.ScenarioStorageException;
+import com.virtualpath.sim.snapshot.SnapshotNotFoundException;
+import com.virtualpath.sim.snapshot.SnapshotRequestException;
+import com.virtualpath.sim.snapshot.SnapshotStorageException;
 
 /**
  * Translates exceptions into the uniform {@link ApiError} JSON body
@@ -60,6 +69,66 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
                 .body(new ApiError("SCENARIO_STORAGE_ERROR", "The scenario could not be persisted.", null));
     }
 
+    @ExceptionHandler(ScenarioInvalidException.class)
+    public ResponseEntity<ApiError> handleScenarioInvalid(ScenarioInvalidException ex) {
+        ApiError error = new ApiError(
+                "SCENARIO_INVALID",
+                ex.getMessage(),
+                ex.errorDetails(),
+                ex.getValidationResult());
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY).body(error);
+    }
+
+    @ExceptionHandler(RunNotFoundException.class)
+    public ResponseEntity<ApiError> handleRunNotFound(RunNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ApiError("RUN_NOT_FOUND", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(RunSeedNotFoundException.class)
+    public ResponseEntity<ApiError> handleRunSeedNotFound(RunSeedNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ApiError("RUN_SEED_NOT_FOUND", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(RunRequestException.class)
+    public ResponseEntity<ApiError> handleRunRequest(RunRequestException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiError("INVALID_RUN_REQUEST", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(RunStorageException.class)
+    public ResponseEntity<ApiError> handleRunStorage(RunStorageException ex) {
+        log.error("Simulation run storage failure", ex);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(new ApiError("RUN_STORAGE_ERROR", "The simulation run could not be persisted.", null));
+    }
+
+    @ExceptionHandler(ComparisonRequestException.class)
+    public ResponseEntity<ApiError> handleComparisonRequest(ComparisonRequestException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiError("INVALID_COMPARISON_REQUEST", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(SnapshotNotFoundException.class)
+    public ResponseEntity<ApiError> handleSnapshotNotFound(SnapshotNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ApiError("SNAPSHOT_NOT_FOUND", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(SnapshotRequestException.class)
+    public ResponseEntity<ApiError> handleSnapshotRequest(SnapshotRequestException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiError("INVALID_SNAPSHOT_REQUEST", ex.getMessage(), null));
+    }
+
+    @ExceptionHandler(SnapshotStorageException.class)
+    public ResponseEntity<ApiError> handleSnapshotStorage(SnapshotStorageException ex) {
+        log.error("Snapshot storage failure", ex);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(new ApiError("SNAPSHOT_STORAGE_ERROR", "The snapshot could not be persisted.", null));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiError> handleUnexpected(Exception ex) {
         log.error("Unhandled exception while serving request", ex);
@@ -83,7 +152,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         List<String> sortedDetails = details.stream().distinct().sorted().toList();
         ApiError error = new ApiError(
                 "VALIDATION_FAILED",
-                "Scenario payload violates the Scenario v1 schema constraints.",
+                "Request payload violates the schema constraints.",
                 sortedDetails);
         return new ResponseEntity<>(error, headers, HttpStatus.BAD_REQUEST);
     }

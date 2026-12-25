@@ -19,6 +19,7 @@ import java.util.TreeMap;
 
 import org.springframework.stereotype.Component;
 
+import com.virtualpath.sim.des.DistributionSampler;
 import com.virtualpath.sim.scenario.Aisle;
 import com.virtualpath.sim.scenario.Connection;
 import com.virtualpath.sim.scenario.ConstantDistribution;
@@ -61,6 +62,24 @@ import com.virtualpath.sim.scenario.Zone;
  *   <li>{@code SHIFT_OVERLAP} – two shifts overlap with positive duration</li>
  *   <li>{@code DISTRIBUTION_INVALID} – distribution parameters violate Scenario v1 semantics</li>
  * </ul>
+ *
+ * <p>Additional rules (severity {@code warning} / {@code info}, plus one capacity error):</p>
+ * <ul>
+ *   <li>{@code CAPACITY_INSUFFICIENT} (error) – per station, the required load
+ *       {@code sum over orders routed through the station of qty * mean(cycleTime)} exceeds the
+ *       available time of the shift calendar clipped to {@code [0, horizon]}
+ *       ({@code sum over shifts of duration - breaks}). The mean of a distribution is
+ *       constant = value, uniform = (min + max) / 2, triangular = (min + mode + max) / 3,
+ *       normal = mean, lognormal = exp(mu + sigma^2 / 2), exponential = mean,
+ *       empirical = average(samples). Capacity is only evaluated when every shift window and
+ *       break is structurally valid; otherwise SHIFT_WINDOW_INVALID / SHIFT_BREAK_INVALID already
+ *       report the problem and available time is undefined.</li>
+ *   <li>{@code PRODUCT_BOM_MISSING} (warning) – product with absent or empty {@code bom}</li>
+ *   <li>{@code ORDER_DUE_DATE_UNREACHABLE} (warning) – order with {@code dueAt} where
+ *       {@code releaseAt + qty * sum over route stations of mean(cycleTime) > dueAt}
+ *       (unknown route stations are skipped and reported by ROUTE_UNKNOWN_STATION)</li>
+ *   <li>{@code PRODUCT_WITHOUT_ORDERS} (info) – product not referenced by any order</li>
+ * </ul>
  */
 @Component
 public class ScenarioValidator {
@@ -80,6 +99,10 @@ public class ScenarioValidator {
     public static final String SHIFT_BREAK_INVALID = "SHIFT_BREAK_INVALID";
     public static final String SHIFT_OVERLAP = "SHIFT_OVERLAP";
     public static final String DISTRIBUTION_INVALID = "DISTRIBUTION_INVALID";
+    public static final String CAPACITY_INSUFFICIENT = "CAPACITY_INSUFFICIENT";
+    public static final String PRODUCT_BOM_MISSING = "PRODUCT_BOM_MISSING";
+    public static final String ORDER_DUE_DATE_UNREACHABLE = "ORDER_DUE_DATE_UNREACHABLE";
+    public static final String PRODUCT_WITHOUT_ORDERS = "PRODUCT_WITHOUT_ORDERS";
 
     private static final double EPSILON = 1e-9;
 
@@ -104,6 +127,10 @@ public class ScenarioValidator {
         checkAisles(scenario, violations);
         checkShifts(scenario, violations);
         checkDistributions(stations, violations);
+        checkCapacity(scenario, stations, violations);
+        checkProductBom(scenario, violations);
+        checkOrderDueDates(scenario, stations, violations);
+        checkProductsWithoutOrders(scenario, violations);
 
         return buildResult(scenario.scenarioId(), violations);
     }
@@ -618,6 +645,223 @@ public class ScenarioValidator {
             return null;
         }
         return "unsupported distribution type " + distribution.getClass().getSimpleName();
+    }
+
+    // ------------------------------------------------------------------ capacity, BOM, due dates, product coverage
+
+    private static void checkCapacity(Scenario scenario, List<Station> stations, List<Violation> out) {
+        Double horizon = scenario.simulation() == null ? null : scenario.simulation().horizon();
+        if (horizon == null) {
+            return;
+        }
+        List<Shift> shifts = safe(scenario.shifts());
+        if (!shiftCalendarValid(shifts, horizon)) {
+            // Structural shift problems are reported by SHIFT_WINDOW_INVALID / SHIFT_BREAK_INVALID.
+            return;
+        }
+        double available = availableSeconds(shifts, horizon);
+        Map<String, Station> stationById = new LinkedHashMap<>();
+        for (Station station : stations) {
+            if (station.id() != null) {
+                stationById.putIfAbsent(station.id(), station);
+            }
+        }
+        Map<String, Product> productById = new LinkedHashMap<>();
+        for (Product product : safe(scenario.products())) {
+            if (product != null && product.id() != null) {
+                productById.putIfAbsent(product.id(), product);
+            }
+        }
+        Map<String, Double> loadByStation = new LinkedHashMap<>();
+        for (Order order : safe(scenario.orders())) {
+            if (order == null || order.qty() == null || order.qty() <= 0) {
+                continue;
+            }
+            Product product = productById.get(order.productId());
+            if (product == null || product.route() == null) {
+                continue;
+            }
+            for (String stationId : product.route()) {
+                Station station = stationId == null ? null : stationById.get(stationId);
+                if (station == null) {
+                    continue;
+                }
+                double mean = stationMean(station);
+                if (mean > 0.0) {
+                    loadByStation.merge(stationId, order.qty() * mean, Double::sum);
+                }
+            }
+        }
+        for (Map.Entry<String, Station> entry : stationById.entrySet()) {
+            String stationId = entry.getKey();
+            double load = loadByStation.getOrDefault(stationId, 0.0);
+            if (load > available + EPSILON) {
+                out.add(new Violation(
+                        CAPACITY_INSUFFICIENT,
+                        Severity.error,
+                        sortedIds(stationId),
+                        "Station " + stationId + " requires " + formatNumber(load)
+                                + " s of processing for routed orders but only " + formatNumber(available)
+                                + " s of shift time are available within the " + formatNumber(horizon)
+                                + " s horizon.",
+                        "Add shift capacity, reduce the ordered quantity or add a parallel station for "
+                                + stationId + "."));
+            }
+        }
+    }
+
+    private static boolean shiftCalendarValid(List<Shift> shifts, double horizon) {
+        for (Shift shift : shifts) {
+            if (shift == null) {
+                continue;
+            }
+            if (shift.start() == null || shift.end() == null
+                    || shift.start() >= shift.end() || shift.end() > horizon + EPSILON) {
+                return false;
+            }
+            for (ShiftBreak shiftBreak : safe(shift.breaks())) {
+                if (shiftBreak == null || shiftBreak.start() == null || shiftBreak.end() == null
+                        || shiftBreak.start() >= shiftBreak.end()
+                        || shiftBreak.start() < shift.start() || shiftBreak.end() > shift.end()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static double availableSeconds(List<Shift> shifts, double horizon) {
+        double total = 0.0;
+        for (Shift shift : shifts) {
+            if (shift == null) {
+                continue;
+            }
+            double start = Math.max(0.0, shift.start());
+            double end = Math.min(horizon, shift.end());
+            if (end <= start) {
+                continue;
+            }
+            List<double[]> intervals = new ArrayList<>();
+            if (shift.breaks() != null) {
+                for (ShiftBreak shiftBreak : shift.breaks()) {
+                    if (shiftBreak == null || shiftBreak.start() == null || shiftBreak.end() == null) {
+                        continue;
+                    }
+                    double breakStart = Math.max(start, Math.min(end, shiftBreak.start()));
+                    double breakEnd = Math.max(start, Math.min(end, shiftBreak.end()));
+                    if (breakEnd > breakStart) {
+                        intervals.add(new double[]{breakStart, breakEnd});
+                    }
+                }
+            }
+            intervals.sort(Comparator.comparingDouble(interval -> interval[0]));
+            double cursor = start;
+            double worked = 0.0;
+            for (double[] interval : intervals) {
+                if (interval[0] > cursor) {
+                    worked += Math.min(interval[0], end) - cursor;
+                }
+                cursor = Math.max(cursor, interval[1]);
+            }
+            if (cursor < end) {
+                worked += end - cursor;
+            }
+            total += worked;
+        }
+        return total;
+    }
+
+    private static double stationMean(Station station) {
+        if (station == null || station.process() == null || station.process().cycleTime() == null) {
+            return 0.0;
+        }
+        try {
+            return DistributionSampler.mean(station.process().cycleTime());
+        } catch (RuntimeException ex) {
+            return 0.0;
+        }
+    }
+
+    private static void checkProductBom(Scenario scenario, List<Violation> out) {
+        for (Product product : safe(scenario.products())) {
+            if (product == null || product.id() == null) {
+                continue;
+            }
+            if (product.bom() == null || product.bom().isEmpty()) {
+                out.add(new Violation(
+                        PRODUCT_BOM_MISSING,
+                        Severity.warning,
+                        sortedIds(product.id()),
+                        "Product " + product.id() + " has an absent or empty bom (no materials declared per unit).",
+                        "Declare the material ids consumed per unit in bom of product " + product.id() + "."));
+            }
+        }
+    }
+
+    private static void checkOrderDueDates(Scenario scenario, List<Station> stations, List<Violation> out) {
+        Map<String, Station> stationById = new LinkedHashMap<>();
+        for (Station station : stations) {
+            if (station.id() != null) {
+                stationById.putIfAbsent(station.id(), station);
+            }
+        }
+        Map<String, Product> productById = new LinkedHashMap<>();
+        for (Product product : safe(scenario.products())) {
+            if (product != null && product.id() != null) {
+                productById.putIfAbsent(product.id(), product);
+            }
+        }
+        for (Order order : safe(scenario.orders())) {
+            if (order == null || order.id() == null || order.dueAt() == null
+                    || order.qty() == null || order.qty() <= 0) {
+                continue;
+            }
+            Product product = productById.get(order.productId());
+            if (product == null || product.route() == null) {
+                continue;
+            }
+            double perUnit = 0.0;
+            for (String stationId : product.route()) {
+                Station station = stationId == null ? null : stationById.get(stationId);
+                if (station != null) {
+                    perUnit += stationMean(station);
+                }
+            }
+            double releaseAt = order.releaseAt() == null ? 0.0 : order.releaseAt();
+            double earliestCompletion = releaseAt + order.qty() * perUnit;
+            if (earliestCompletion > order.dueAt() + EPSILON) {
+                out.add(new Violation(
+                        ORDER_DUE_DATE_UNREACHABLE,
+                        Severity.warning,
+                        sortedIds(order.id()),
+                        "Order " + order.id() + " earliest estimated completion is "
+                                + formatNumber(earliestCompletion) + " s (releaseAt "
+                                + formatNumber(releaseAt) + " s + " + order.qty() + " x "
+                                + formatNumber(perUnit) + " s) which exceeds dueAt "
+                                + formatNumber(order.dueAt()) + " s.",
+                        "Relax dueAt of order " + order.id() + ", release it earlier or add capacity."));
+            }
+        }
+    }
+
+    private static void checkProductsWithoutOrders(Scenario scenario, List<Violation> out) {
+        Set<String> referenced = new HashSet<>();
+        for (Order order : safe(scenario.orders())) {
+            if (order != null && order.productId() != null) {
+                referenced.add(order.productId());
+            }
+        }
+        for (Product product : safe(scenario.products())) {
+            if (product == null || product.id() == null || referenced.contains(product.id())) {
+                continue;
+            }
+            out.add(new Violation(
+                    PRODUCT_WITHOUT_ORDERS,
+                    Severity.info,
+                    sortedIds(product.id()),
+                    "Product " + product.id() + " is not referenced by any order.",
+                    "Add a work order for product " + product.id() + " or remove the unused product."));
+        }
     }
 
     // ------------------------------------------------------------------ result

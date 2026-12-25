@@ -7,7 +7,7 @@ A **discrete-event simulation (DES) and deterministic rule validation** service 
 - **MES** (`virtual-path-mes`) AI orchestrator and scenario workbench call this service for validation, simulation and scenario comparison;
 - This service is **not coupled to MES transactional data** — it collaborates through the JSON Schemas under `contracts/` and a REST API.
 
-> Status: **M2 foundation (`0.1.0-SNAPSHOT`)** — contract schemas v1, the Scenario v1 domain model with strict JSON binding, a file-backed scenario store, the deterministic rule validation engine and the scenario/validation REST API are implemented. The DES kernel, snapshots and A/B comparison are still pending (see `../DEVELOPMENT_PLAN.md`).
+> Status: **M2 complete (`0.1.0-SNAPSHOT`)** — contract schemas v1, Scenario v1 domain model with strict JSON binding and file-backed store, deterministic rule validation engine (17 rule codes), DES kernel with deterministic keyed RNG and virtual-clock event scheduling, KPIs and NDJSON event log (SimEvent v1), synchronous run API, A/B/N-way comparison API, immutable scenario snapshots, and all remaining M2 rules are implemented and tested.
 
 ---
 
@@ -31,35 +31,139 @@ See [`contracts/README.md`](contracts/README.md) for fields, enums and versionin
 | Capability | Status | Description |
 | --- | --- | --- |
 | **Scenario v1 model & strict JSON** | Done | Full Java mapping of `scenario.v1.schema.json` (Scenario, Units, Zone, Line, Station, Transform, Footprint, Process, Buffer, Distribution, Product, Order, Shift, Aisle, Connection, SimulationSettings, Metadata). Unknown JSON properties, unknown `dist` discriminators and non-integer values for integer fields fail with `400`; schema constraints (`@Pattern`, `@Min`, `@Size`, ...) are enforced with Bean Validation |
-| **Scenario store** | Done | `ScenarioStore` interface + file-backed `FileScenarioStore` writing `data/scenarios/<scenarioId>.json` (`sim.storage.scenario-dir`, default `./data/scenarios`). Thread-safe in-memory cache (`ConcurrentHashMap`), atomic file writes (temp file + atomic move), documents reloaded on startup |
-| **Deterministic rule validation** | Done | Pure rule engine covering duplicate ids, route integrity, order products, connection integrity & reachability, footprint overlap (rotated OBB / SAT), clearance, aisle width, shift windows/breaks/overlap and distribution semantics. Canonically sorted `ValidationResult` v1; all three example scenarios validate with zero violations |
-| **DES kernel** | Pending (M2) | Virtual-clock event scheduler + deterministic RNG derived per `(scenarioId, seed, entityId)`; Machine / Buffer / Job / Shift / Failure entities; processing, failures, changeover, scrap and rework; distribution sampling (constant / uniform / triangular / normal / lognormal / exponential / empirical) |
-| **KPIs & event log** | Pending (M2) | Throughput, lead time, OEE, station utilization, blocked/starved ratio, on-time delivery, bottleneck ranking; NDJSON event log (filterable by time window/entity, gzip streaming) |
-| **Snapshots & comparison** | Pending (M2) | Scenario version table (scenario id, parameter JSON, KPIs, timestamp); A/B comparison of throughput, bottlenecks, utilization, due-date performance (`/sim-runs`, `/comparisons`, `/scenarios/{id}/snapshots`) |
+| **Scenario store** | Done | `ScenarioStore` + file-backed `FileScenarioStore` writing `data/scenarios/<scenarioId>.json` (`sim.storage.scenario-dir`). Thread-safe cache, atomic file writes, documents reloaded on startup |
+| **Deterministic rule validation** | Done | Pure rule engine with 17 rule codes (duplicate ids, route integrity, order products, connections & reachability, rotated-OBB footprint overlap & clearance, aisles, shift windows/breaks/overlap, distribution semantics, capacity vs. shift calendar, BOM presence, due-date reachability, product coverage). Canonically sorted `ValidationResult` v1; all three example scenarios validate with zero violations |
+| **DES kernel** | Done | Pure-Java virtual-clock event scheduler (priority queue with insertion-sequence tie-break), keyed deterministic RNG, jobs/orders/machines/buffers/shifts/failures, setup on product change, scrap, blocking & starvation, shift/break pausing, transport via direct edge or Dijkstra shortest path, all 7 distribution types. 50 stations × 500 orders × 8 h runs in well under 2 s single-threaded |
+| **KPIs & event log** | Done | Throughput, lead time (avg & P95), on-time rate, scrap, per-station state times/fractions, utilization, OEE (availability × performance × quality), bottleneck ranking, deterministic warnings; SimEvent v1 NDJSON logs with `minimal` / `standard` / `full` detail levels |
+| **Runs, comparisons & snapshots** | Done | Synchronous `/sim-runs` (rejects invalid scenarios with a full `ValidationResult`), NDJSON streaming `/sim-runs/{id}/events`, `/comparisons` with scalar KPI and per-station utilization deltas vs. the first run, immutable `/scenarios/{id}/snapshots` with SHA-256 content hash, timestamps and optional run KPI summaries |
 
-### Implemented rule codes
+### Rule codes (17)
 
-All implemented rules currently emit `severity: "error"`; a result is `valid: true` exactly when it contains no error-severity violation.
+A validation result is `valid: true` exactly when it contains no `error`-severity violation.
 
-| Code | Rule |
+| Code | Severity | Rule |
+| --- | --- | --- |
+| `DUPLICATE_ID` | error | Duplicate id among zones, lines, stations, products, orders, shifts (when `id` is present) or aisles |
+| `ROUTE_UNKNOWN_STATION` | error | A product route references a station id that does not exist |
+| `ROUTE_REPEATED_STATION` | error | A product route visits the same station more than once |
+| `ORDER_UNKNOWN_PRODUCT` | error | An order references a product id that does not exist |
+| `CONNECTION_UNKNOWN_STATION` | error | A connection `from` or `to` references a station id that does not exist |
+| `CONNECTION_UNREACHABLE` | error | No directed path exists between two consecutive stations of a product route when `connections` is present (omitted `connections` means implicit route links; an explicit empty array means no links) |
+| `LAYOUT_FOOTPRINT_OVERLAP` | error | Two station footprints intersect (rectangles of `footprint.size` centred on `transform.pos` X/Z and rotated by `rotY`; Separating Axis Theorem) |
+| `LAYOUT_CLEARANCE_VIOLATION` | error | Two non-overlapping footprints have an edge-to-edge gap smaller than `max(clearanceA, clearanceB)` |
+| `AISLE_WIDTH_BELOW_MIN` | error | `aisle.width < aisle.minWidth` (when `minWidth` is present) |
+| `SHIFT_WINDOW_INVALID` | error | `shift.start >= shift.end` or `shift.end > simulation.horizon` |
+| `SHIFT_BREAK_INVALID` | error | A break lies outside `[shift.start, shift.end]` or has `break.start >= break.end` |
+| `SHIFT_OVERLAP` | error | Two shifts overlap with positive duration (touching windows such as `[0, 14400]` and `[14400, 28800]` are allowed) |
+| `DISTRIBUTION_INVALID` | error | `triangular`: `min <= mode <= max`; `uniform`: `min <= max`; `normal`: `min <= max` when both truncation bounds are present; `empirical`: `samples` non-empty (plus basic positivity guards for all kinds) |
+| `CAPACITY_INSUFFICIENT` | error | Per station, required load = Σ over orders routed through the station of `order.qty × mean(cycleTime)` (a station repeated in a route is counted per visit) exceeds available time = Σ over shifts of `(duration − breaks)` clipped to `[0, horizon]`. Only evaluated when every shift window and break is structurally valid (otherwise `SHIFT_*` violations already report the problem) |
+| `PRODUCT_BOM_MISSING` | warning | A product has an absent or empty `bom` |
+| `ORDER_DUE_DATE_UNREACHABLE` | warning | An order with `dueAt` satisfies `releaseAt + qty × Σ over route stations of mean(cycleTime) > dueAt` (unknown route stations are skipped) |
+| `PRODUCT_WITHOUT_ORDERS` | info | A product is not referenced by any order |
+
+Distribution means used by `CAPACITY_INSUFFICIENT` and `ORDER_DUE_DATE_UNREACHABLE`:
+
+| `dist` | Mean |
 | --- | --- |
-| `DUPLICATE_ID` | Duplicate id among zones, lines, stations, products, orders, shifts (when `id` is present) or aisles |
-| `ROUTE_UNKNOWN_STATION` | A product route references a station id that does not exist |
-| `ROUTE_REPEATED_STATION` | A product route visits the same station more than once |
-| `ORDER_UNKNOWN_PRODUCT` | An order references a product id that does not exist |
-| `CONNECTION_UNKNOWN_STATION` | A connection `from` or `to` references a station id that does not exist |
-| `CONNECTION_UNREACHABLE` | No directed path exists between two consecutive stations of a product route when `connections` is present (omitted `connections` means implicit route links; an explicit empty array means no links) |
-| `LAYOUT_FOOTPRINT_OVERLAP` | Two station footprints intersect. Footprints are rectangles of `footprint.size` centred on `transform.pos` (X/Z) and rotated by `rotY`; overlap is decided with the Separating Axis Theorem |
-| `LAYOUT_CLEARANCE_VIOLATION` | Two non-overlapping footprints have an edge-to-edge gap smaller than `max(clearanceA, clearanceB)` |
-| `AISLE_WIDTH_BELOW_MIN` | `aisle.width < aisle.minWidth` (when `minWidth` is present) |
-| `SHIFT_WINDOW_INVALID` | `shift.start >= shift.end` or `shift.end > simulation.horizon` |
-| `SHIFT_BREAK_INVALID` | A break lies outside `[shift.start, shift.end]` or has `break.start >= break.end` |
-| `SHIFT_OVERLAP` | Two shifts overlap with positive duration (touching windows such as `[0, 14400]` and `[14400, 28800]` are allowed) |
-| `DISTRIBUTION_INVALID` | `triangular`: `min <= mode <= max`; `uniform`: `min <= max`; `normal`: `min <= max` when both truncation bounds are present; `empirical`: `samples` must be non-empty (plus basic positivity guards for all distribution kinds) |
+| `constant` | `value` |
+| `uniform` | `(min + max) / 2` |
+| `triangular` | `(min + mode + max) / 3` |
+| `normal` | `mean` |
+| `lognormal` | `exp(mu + sigma² / 2)` |
+| `exponential` | `mean` |
+| `empirical` | arithmetic mean of `samples` |
 
-**Determinism**: the engine is a pure function of the scenario. Violations are sorted by `code`, then `entityIds`, then `message`; each violation's `entityIds` are sorted and unique; identical items are de-duplicated. Output conforms to `contracts/schemas/validation-result.v1.schema.json`.
+**Determinism**: the rule engine is a pure function of the scenario. Violations are sorted by `code`, then `entityIds`, then `message`; each violation's `entityIds` are sorted and unique; identical violations are de-duplicated. Output conforms to `contracts/schemas/validation-result.v1.schema.json`.
 
-Not yet implemented (planned for the rest of M2): equipment count vs demand (`EQUIPMENT_COUNT_INSUFFICIENT`), BOM consistency, process route completeness, order due-date warnings and other capacity-related rules.
+---
+
+## DES kernel (`com.virtualpath.sim.des`)
+
+Pure Java, no Spring. `DesKernel.run(scenario, seed, detail)` returns a `SimulationResult` (deterministic `SimKpi` + ordered `List<SimEvent>`).
+
+### Determinism guarantees
+
+- **Keyed RNG**: every random decision uses its own stream `DeterministicRng.forStream(scenarioId, seed, streamName)`, seeded with the first 8 bytes of `SHA-256(scenarioId + '\0' + seed + '\0' + streamName)` and expanded with SplitMix64 (fully specified, JDK-independent).
+  - cycle time: `cycle|<stationId>|<jobId>` (one draw per job-station visit)
+  - scrap draw: `scrap|<stationId>|<jobId>` (uniform compared with `scrapRate` on finish)
+  - time to failure: `failure|<stationId>|<failureEpoch>` (exponential with mean `mtbf`)
+- **Event ordering**: internal events are ordered by `(time, insertion sequence)`; station work at the same time is settled in ascending station index order; job ids are assigned sequentially (`job_1`, `job_2`, ...) in order-release order.
+- **Result**: the same scenario + seed + detail always reproduces identical KPI values (no timestamps or timings inside `SimKpi`) and a byte-identical NDJSON event log. Different seeds change outcomes whenever a non-constant distribution, scrap or failure is sampled. A scenario made only of constant values, zero scrap and no failures produces identical results for every seed.
+- The event log's `t` is non-decreasing, starts at 0 and never exceeds `simulation.horizon`; the KPI window `(warmup, horizon]` never truncates the event log.
+
+### Flow model
+
+- **Orders**: each order releases `qty` jobs at `releaseAt` (default 0); jobs arrive at the first station of the product route and wait in that station's release backlog, ordered by `order.priority` descending, then order index, then unit index ascending. Orders releasing after the horizon are ignored with a warning.
+- **Stations**: every station has an input buffer (`buffer.in.capacity`, default **0**), an output buffer (`buffer.out.capacity`, default **0**) and a machine processing one job at a time.
+  - A job finishing at station P is pushed into `P.out` when `outCap > 0` and there is space; otherwise the machine holds the finished job and becomes `blocked` until `P.out` has space again.
+  - A finished job leaves `P.out` (or the blocked machine when `outCap == 0`) for the next station N once its travel is ready (`finish + travelTime`) and N can accept it: `N.in` has space (`inCap > 0`), or for `inCap == 0` N's machine is free (direct hand-off; "no waiting room").
+  - The last route station hands finished units straight to shipping (its output buffer is not used). Scrapped units leave the line immediately at the station where they were scrapped.
+- **Transport**: with explicit `connections`, the direct edge `from → to` (minimum `travelTime` if parallel edges exist) always wins; otherwise the shortest travel time over the directed connection graph is used (Dijkstra). If no path exists, travel time is treated as 0 and a warning is recorded. When `connections` is omitted, consecutive route stations are implicit links with travel time 0.
+- **Setup**: when a station starts a job whose product differs from the previous job's product and `process.setup > 0`, it spends `setup` seconds in state `setup` before processing. The first job on a station never needs setup.
+- **Failures**: active when both `process.mtbf` (> 0) and `process.mttr` are present. Time-to-failure ~ Exponential(mean `mtbf`) runs only while the machine is in `setup` or `processing` (paused while `blocked`, `starved`, `idle` or `down`). On failure the machine is `down` for the constant `mttr` seconds (repair continues through breaks/off-shift) and then resumes the interrupted phase with its remaining work. `mtbf` without `mttr` disables failures for that station with a warning.
+- **Scrap**: on processing finish, `scrap|<stationId>|<jobId>` is compared with `process.scrapRate`; a scrapped unit counts as scrap at that station, does not continue routing and cancels its remaining downstream visits.
+- **Shift calendar**: work happens only inside shifts minus breaks (clipped to `[0, horizon]`). Processing and setup in progress pause at break/off-shift boundaries and resume at the next on-shift boundary; off-shift time never consumes cycle or setup time. Jobs released during a break wait in the release backlog until the shift resumes.
+- **Machine states**: `idle` (in-shift, available, no pending visit left for this station — or paused off-shift), `starved` (in-shift, available, at least one future visit to this station is still pending), `setup`, `processing`, `blocked` (holding a finished job that cannot move), `down`.
+
+### Distributions
+
+`constant` (value), `uniform` (inverse transform), `triangular` (inverse CDF, mode may equal a bound), `normal` (Box-Muller, optional `min`/`max` clamp, lower clamp defaults to 0), `lognormal` (`exp(mu + sigma·z)`), `exponential` (`-mean·ln(1-u)`), `empirical` (uniform index with replacement).
+
+### KPIs
+
+All KPIs aggregate activity in the **KPI window `(warmup, horizon]`** (strictly after `warmup`, up to and including `horizon`); time based values are additionally clipped to the shift calendar.
+
+| KPI | Definition |
+| --- | --- |
+| `throughputUnits` | Good (non-scrap) units that finished their last route station in the KPI window |
+| `leadTimeAvgSec` | Mean of `completion − order.releaseAt` over those good units (0 if none) |
+| `leadTimeP95Sec` | 95th percentile of the same lead times, nearest-rank (`index = ceil(0.95·n) − 1` on the sorted samples; 0 if none) |
+| `onTimeRate` | Orders completed in the KPI window whose last unit was disposed (good or scrap) at or before `dueAt`, divided by all orders completed in the window; orders without `dueAt` count as on-time; **1.0** when no order completed in the window |
+| `ordersCompleted` / `ordersOnTime` | Counts behind `onTimeRate` |
+| `scrapUnits` | Units scrapped at any station in the KPI window (sum of station `scrapUnits`) |
+| `averageUtilization` / `maximumUtilization` | Mean / maximum of station `utilization` |
+| `bottlenecks` | Stations ranked by `utilization` descending, ties broken by `stationId` ascending; rank 1 is the primary constraint. Each entry carries `rank`, `stationId`, `utilization`, `blockedFraction`, `starvedFraction` |
+| `stations[]` | Per-station KPI (below) |
+| `warnings` | Deterministic kernel warnings (unreachable connection, ignored order/route/station, duplicate ids, `mtbf` without `mttr`, unusable shift) |
+
+Per-station KPI (`StationKpi`):
+
+- `availableSec`: shift-on seconds inside the KPI window (shift windows minus breaks).
+- `processingSec`, `setupSec`, `blockedSec`, `starvedSec`, `downSec`, `idleSec`: state durations inside `availableSec`; the six fractions (`*Fraction = sec / availableSec`, 0 when `availableSec = 0`) add up to 1.
+- `utilization = processingFraction + setupFraction`.
+- `completedUnits`: good units that finished their visit at this station in the KPI window; `scrapUnits`: units scrapped at this station in the KPI window.
+- **OEE** = `availability × performance × quality`:
+  - `availability = 1 − downFraction` (0 when `availableSec = 0`)
+  - `performance = meanCycleTimeSec × (completedUnits + scrapUnits) / (availableSec − downSec)` (0 when the denominator is 0; the ideal rate is one unit per mean cycle time, so blocked/starved/idle time lowers performance)
+  - `quality = completedUnits / (completedUnits + scrapUnits)` (0 when nothing was processed)
+- `meanCycleTimeSec` (used for performance) is the analytic mean of the station's `cycleTime` distribution.
+
+**Aggregate KPIs** (`KpiAggregate` in a run record and comparisons) are the arithmetic means of the per-seed scalar and per-station KPIs; `aggregate.oee` is recomputed as `mean availability × mean performance × mean quality`; `warnings` is the ordered union of the seeds' warnings.
+
+### Event log (SimEvent v1, NDJSON)
+
+Each line matches `contracts/schemas/sim-event.v1.schema.json`: only the keys `t`, `type`, `entityId`, `entityType`, `state`, `orderId`, `productId`, `stationId`, `data` (nulls omitted), `t` non-decreasing.
+
+| Type | entityId / entityType | Fields | `data` |
+| --- | --- | --- | --- |
+| `shift.change` | shift id (or `shift_<n>`) / `shift` | — | `{ "state": "on" \| "off" }` |
+| `job.arrive` | `job_<n>` / `job` | `orderId`, `productId`, `stationId` (first station) | `{ "unit": 1..qty }` |
+| `job.start` | `job_<n>` / `job` | `orderId`, `productId`, `stationId` | `{ "visit": 1..routeLength }` |
+| `job.finish` | `job_<n>` / `job` | `orderId`, `productId`, `stationId` | `{ "scrapped": bool, "cycleTime": seconds }` |
+| `machine.state` | stationId / `machine` | `state` (required), `orderId`, `productId` when a job is involved | `{ "reason": ... }` for `down`, `off_shift`, `repaired`, `repaired_off_shift`, `resume`, `product_change`, `output_blocked` |
+| `buffer.push` | `<stationId>.in` \| `<stationId>.out` / `buffer` | `orderId`, `productId`, `stationId` | `{ "jobId", "occupancy", "capacity" }` |
+| `buffer.pop` | `<stationId>.in` \| `<stationId>.out` / `buffer` | `orderId`, `productId`, `stationId` | `{ "jobId", "occupancy", "capacity" }` |
+| `order.done` | orderId / `order` | `orderId` (required), `productId` | `{ "produced", "scrap" }` plus `"dueAt"`, `"onTime"` when the order has `dueAt` |
+
+Detail levels (`POST /api/v1/sim-runs` `detail`, default `scenario.simulation.detail`):
+
+| Level | Events written |
+| --- | --- |
+| `minimal` | `order.done`, `shift.change`, `machine.state` with `state == "down"` only |
+| `standard` | All event types except `buffer.push` / `buffer.pop` |
+| `full` | Every event including buffer pushes and pops |
+
+Detail filtering never changes KPI values, only `eventCount` and the log itself.
 
 ---
 
@@ -67,8 +171,8 @@ Not yet implemented (planned for the rest of M2): equipment count vs demand (`EQ
 
 Prerequisites: JDK 17, Maven 3.9+, Python 3.12 (for contract tests only).
 
-```powershell
-# 1) Run the service (default port 8090, override with SIM_PORT; scenario dir override with SIM_SCENARIO_DIR)
+```bash
+# 1) Run the service (default port 8090; SIM_PORT, SIM_SCENARIO_DIR, SIM_RUN_DIR, SIM_SNAPSHOT_DIR override the defaults)
 mvn spring-boot:run
 
 # 2) Health check
@@ -80,60 +184,178 @@ curl -X POST http://localhost:8090/api/v1/scenarios -H "Content-Type: applicatio
 curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/validate
 # {"schemaVersion":"1.0","scenarioId":"scn_inspection_line","valid":true,"violations":[],"summary":{"errors":0,"warnings":0,"infos":0}}
 
-# 4) Java build and tests (117 tests)
+# 4) Simulate (runs all configured seeds synchronously; returns 201 with runId, per-seed kpis, aggregate and eventLogRefs)
+curl -X POST http://localhost:8090/api/v1/sim-runs -H "Content-Type: application/json" -d '{"scenarioId":"scn_inspection_line"}'
+curl http://localhost:8090/api/v1/sim-runs
+curl "http://localhost:8090/api/v1/sim-runs/<runId>/events?seed=1"   # NDJSON stream
+
+# 5) Snapshot the scenario with a run summary, then compare two runs against the first one
+curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots -H "Content-Type: application/json" -d '{"label":"baseline","runIds":["<runId>"]}'
+curl http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots
+curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: application/json" -d '{"runIds":["<runIdA>","<runIdB>"]}'
+
+# 6) Java build and tests (215 tests; includes the 50 stations x 500 orders x 8 h performance check)
 mvn test
 
-# 5) Contract tests (JSON Schema + example fixtures, 43 tests)
+# 7) Contract tests (JSON Schema + example fixtures, 43 tests)
 py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
 
-### API
+> JSON bodies shown with single quotes are bash/curl syntax; in PowerShell use `--data-binary "@file.json"` or escape the double quotes.
+
+### API (`/api/v1`)
 
 | Method | Path | Description |
 | --- | --- | --- |
-| POST | `/api/v1/scenarios` | Store a new scenario. `201` + stored scenario + `Location` header; `400` invalid payload; `409` when `scenarioId` already exists |
-| PUT | `/api/v1/scenarios/{scenarioId}` | Replace a stored scenario. `200` + stored scenario; `400` invalid payload or body `scenarioId` differs from the path; `404` when not stored |
-| GET | `/api/v1/scenarios/{scenarioId}` | Fetch a stored scenario (`200`), `404` when not stored |
-| GET | `/api/v1/scenarios` | List summaries sorted by `scenarioId`: `{ "scenarioId", "name", "zones", "stations", "products", "orders" }` |
-| POST | `/api/v1/scenarios/{scenarioId}/validate` | Validate a stored scenario and return a `ValidationResult` v1 (`200`); `404` when not stored |
-| POST | `/api/v1/validate` | Validate a scenario sent in the body **without storing it** (draft validation) and return a `ValidationResult` v1 (`200`); `400` invalid payload |
-| GET | `/api/v1/health` | Service status, version, contract version |
-| GET | `/api/v1/meta` | Service metadata and contract versions |
+| POST | `/scenarios` | Store a new scenario. `201` + stored scenario + `Location`; `400` invalid payload; `409` when `scenarioId` already exists |
+| PUT | `/scenarios/{scenarioId}` | Replace a stored scenario. `200` + stored scenario; `400` invalid payload or body `scenarioId` differs from the path; `404` when not stored |
+| GET | `/scenarios/{scenarioId}` | Fetch a stored scenario (`200`); `404` when not stored |
+| GET | `/scenarios` | List summaries sorted by `scenarioId`: `{ "scenarioId", "name", "zones", "stations", "products", "orders" }` |
+| POST | `/scenarios/{scenarioId}/validate` | Validate a stored scenario → `ValidationResult` v1 (`200`); `404` when not stored |
+| POST | `/validate` | Validate a scenario sent in the body **without storing it** → `ValidationResult` v1 (`200`); `400` invalid payload |
+| POST | `/sim-runs` | Validate the stored scenario, simulate every seed and persist the run. `201` + run record + `Location`; `400` bad request; `404` unknown scenario; `422` scenario has error-severity rule violations (body carries details + the full `ValidationResult` in `validation`) |
+| GET | `/sim-runs` | List persisted run records, newest first (`createdAt` descending, then `runId` descending); optional `?scenarioId=` filter |
+| GET | `/sim-runs/{runId}` | One run record (`200`); `404` `RUN_NOT_FOUND` |
+| GET | `/sim-runs/{runId}/events?seed=<seed>` | Stream the NDJSON event log of one seed (`Content-Type: application/x-ndjson`); `seed` defaults to the first seed of the run; `404` `RUN_NOT_FOUND` / `RUN_SEED_NOT_FOUND` |
+| POST | `/comparisons` | Compare ≥ 2 persisted runs against the first (baseline); `400` invalid/duplicate ids; `404` unknown run |
+| POST | `/scenarios/{scenarioId}/snapshots` | Take an immutable snapshot of the stored scenario. `201` + snapshot + `Location`; `404` unknown scenario/run; `400` run of another scenario |
+| GET | `/scenarios/{scenarioId}/snapshots` | List snapshots of the scenario, newest first (`createdAt` descending, then `snapshotId` descending); `404` unknown scenario |
+| GET | `/scenarios/{scenarioId}/snapshots/{snapshotId}` | One snapshot (`200`); `404` `SNAPSHOT_NOT_FOUND` |
+| GET | `/health` | Service status, version, contract version |
+| GET | `/meta` | Service metadata and contract versions |
 | GET | `/actuator/health` | Actuator health (including liveness / readiness probes) |
+
+#### Simulation runs
+
+`POST /api/v1/sim-runs` request body (unknown properties are rejected):
+
+```json
+{ "scenarioId": "scn_inspection_line", "seeds": [1, 2], "detail": "standard" }
+```
+
+- `scenarioId` (required): stored scenario; validated with the rule engine first. **Any error-severity violation rejects the run** with `422 SCENARIO_INVALID`; warnings and infos do not block a run.
+- `seeds` (optional): non-empty, unique, non-negative integers; defaults to `scenario.simulation.seeds`.
+- `detail` (optional): `minimal` | `standard` | `full`; defaults to `scenario.simulation.detail`.
+- Execution is synchronous; `status` is `COMPLETED`.
+
+`201 Created` response (`SimRunRecord`, also persisted as `<run-dir>/<runId>/run.json` and returned by `GET /sim-runs/{runId}`):
+
+```json
+{
+  "runId": "run_5f0c2a91d4b8e6a1",
+  "scenarioId": "scn_inspection_line",
+  "status": "COMPLETED",
+  "createdAt": "2026-12-25T13:04:05.123Z",
+  "detail": "standard",
+  "seeds": [1, 2, 3],
+  "kpis": [
+    { "scenarioId": "scn_inspection_line", "seed": 1, "detail": "standard", "horizonSec": 28800.0, "warmupSec": 1800.0,
+      "throughputUnits": 80, "leadTimeAvgSec": 523.6665665617509, "leadTimeP95Sec": 954.287919915676, "onTimeRate": 1.0,
+      "ordersCompleted": 1, "ordersOnTime": 1, "scrapUnits": 0, "averageUtilization": 0.024437060183786878, "maximumUtilization": 0.03705779118864856,
+      "stations": [ { "stationId": "st_10", "availableSec": 26400.0, "processingSec": 640.0, "starvedSec": 10200.0, "idleSec": 15560.0, "utilization": 0.024242424242424242, "...": "..." } ],
+      "bottlenecks": [ { "rank": 1, "stationId": "st_40", "utilization": 0.03705779118864856, "blockedFraction": 0.0, "starvedFraction": 0.3874254481530872 } ],
+      "warnings": [], "eventCount": 3213 }
+  ],
+  "aggregate": { "seedCount": 3, "throughputUnits": 80.0, "leadTimeAvgSec": 518.1686363638173, "leadTimeP95Sec": 946.5736299124861, "...": "...", "stations": [ "..." ], "warnings": [] },
+  "eventLogRefs": [
+    { "seed": 1, "events": 3213, "file": "events-1.ndjson", "href": "/api/v1/sim-runs/run_5f0c2a91d4b8e6a1/events?seed=1" },
+    { "seed": 2, "events": 3219, "file": "events-2.ndjson", "href": "/api/v1/sim-runs/run_5f0c2a91d4b8e6a1/events?seed=2" },
+    { "seed": 3, "events": 3222, "file": "events-3.ndjson", "href": "/api/v1/sim-runs/run_5f0c2a91d4b8e6a1/events?seed=3" }
+  ]
+}
+```
+
+`GET /api/v1/sim-runs/{runId}/events?seed=<seed>` streams the file `<run-dir>/<runId>/events-<seed>.ndjson` as `application/x-ndjson;charset=UTF-8`; every line is one SimEvent v1 object and the number of lines equals `eventCount` of the seed's KPI and `events` of its `eventLogRef`. Unknown runs or seeds return the uniform JSON error body with `404`.
+
+#### Comparisons
+
+`POST /api/v1/comparisons` body: `{ "runIds": ["runA", "runB", ...] }` (at least two **distinct** run ids; the first run is the baseline).
+
+```json
+{
+  "baselineRunId": "runA",
+  "runIds": ["runA", "runB"],
+  "runs": [ { "runId": "runA", "scenarioId": "scn_x", "createdAt": "...", "detail": "standard", "seeds": [1, 2, 3], "aggregate": { } }, { } ],
+  "kpis": [
+    { "kpi": "throughputUnits", "baseline": 100.0,
+      "values": [ { "runId": "runA", "value": 100.0, "absoluteDelta": 0.0, "percentageDelta": 0.0 },
+                  { "runId": "runB", "value": 80.0, "absoluteDelta": -20.0, "percentageDelta": -20.0 } ] }
+  ],
+  "stations": [
+    { "stationId": "st_10", "baseline": 0.5,
+      "values": [ { "runId": "runA", "utilization": 0.5, "absoluteDelta": 0.0, "percentageDelta": 0.0 },
+                  { "runId": "runB", "utilization": 0.4, "absoluteDelta": -0.1, "percentageDelta": -20.0 } ] }
+  ]
+}
+```
+
+- `runs[]`: per-run aggregate KPIs in request order.
+- `kpis[]`: one row per scalar aggregate KPI in fixed order: `throughputUnits`, `leadTimeAvgSec`, `leadTimeP95Sec`, `onTimeRate`, `ordersCompleted`, `ordersOnTime`, `scrapUnits`, `averageUtilization`, `maximumUtilization`. Cells follow request order; `absoluteDelta = value − baseline`; `percentageDelta = absoluteDelta / baseline × 100`. The baseline cell carries delta 0 and percentage 0; when `baseline == 0` the `percentageDelta` of non-baseline cells is omitted (undefined).
+- `stations[]`: per-station utilization table; rows are the union of station ids of all runs, sorted ascending. Each row has `baseline` (omitted when the baseline run has no such station) and one cell per run with `utilization`, `absoluteDelta`, `percentageDelta` (0 for the baseline cell; deltas omitted when either value or the baseline is missing, percentage omitted when the baseline is 0). Because the JSON mapper omits nulls, a cell for a station missing in a run only contains `runId`.
+- Identical requests always produce identical bodies.
+
+#### Snapshots
+
+`POST /api/v1/scenarios/{scenarioId}/snapshots` body:
+
+```json
+{ "label": "baseline v1", "note": "optional note", "runIds": ["runA", "runB"] }
+```
+
+- `label` (required, 1–200 chars), `note` (optional, ≤ 4000 chars), `runIds` (optional; de-duplicated in request order; each run must exist and belong to the same scenario, otherwise `404 RUN_NOT_FOUND` / `400 INVALID_SNAPSHOT_REQUEST`).
+- Response `201` (`SnapshotRecord`): `snapshotId` (`snp_<16 hex>`), `scenarioId`, `label`, `note`, `createdAt` (UTC ISO-8601 `yyyy-MM-dd'T'HH:mm:ss.SSS'Z'`), `contentHash`, `runIds`, `runKpis` (`[{ runId, scenarioId, seeds, aggregate }]`), and `scenario` — a deep copy of the scenario document as it was at creation time.
+- `contentHash` = lowercase hex SHA-256 of the compact JSON serialization of the `scenario` document (the same text returned by `GET /api/v1/scenarios/{scenarioId}`).
+- Snapshots are immutable: later `PUT /scenarios/{scenarioId}` updates never change an existing snapshot; a new snapshot of the edited scenario gets a new hash. There is no update or delete endpoint.
+- `GET /scenarios/{scenarioId}/snapshots` returns full snapshot records newest first (`createdAt` descending, then `snapshotId` descending).
 
 #### Validation semantics
 
-- `POST`/`PUT` enforce the **schema-level** Scenario v1 rules (JSON shape, required fields, patterns, ranges, unknown properties) and return `400` on violations.
-- Rule validation (`POST /scenarios/{id}/validate`, `POST /validate`) runs on schema-valid scenarios and reports **semantic** violations in the `200` `ValidationResult` (`valid: false`). Semantically invalid scenarios can be stored and validated afterwards.
-- `400` error bodies with `"error": "VALIDATION_FAILED"` carry a sorted `details` array such as `"zones[0].lines[0].stations[0].footprint.size[1]: must be greater than 0"`; `"error": "MALFORMED_JSON"` covers malformed JSON, unknown properties (with parent path), unknown/missing `dist` and wrong value types.
+- `POST`/`PUT /scenarios` enforce the **schema-level** Scenario v1 rules (JSON shape, required fields, patterns, ranges, unknown properties) and return `400` on violations.
+- Rule validation (`POST /scenarios/{id}/validate`, `POST /validate`) runs on schema-valid scenarios and reports **semantic** violations in the `200` `ValidationResult` (`valid: false`). Semantically invalid scenarios can be stored and validated afterwards; `POST /sim-runs` refuses to simulate them (`422`).
+- `400` error bodies with `"error": "VALIDATION_FAILED"` carry a sorted `details` array such as `"zones[0].lines[0].stations[0].footprint.size[1]: must be greater than 0"`; `"error": "MALFORMED_JSON"` covers malformed JSON, unknown properties (with parent path), unknown/missing `dist`, wrong value types and invalid enum values.
 
 #### Error body
 
-All errors share one JSON shape:
+All errors share one JSON shape (optional fields are omitted when absent):
 
 ```json
-{ "error": "SCENARIO_NOT_FOUND", "message": "Scenario 'scn_x' was not found.", "details": ["optional list"] }
+{ "error": "SCENARIO_NOT_FOUND", "message": "Scenario 'scn_x' was not found.", "details": ["optional list"], "validation": { "schemaVersion": "1.0", "valid": false, "violations": [], "summary": {} } }
 ```
+
+`validation` (a full `ValidationResult` v1) is only present for `422 SCENARIO_INVALID`.
 
 | HTTP status | `error` | When |
 | --- | --- | --- |
-| 400 | `VALIDATION_FAILED` | Bean Validation rejected the Scenario payload (schema constraints) |
-| 400 | `MALFORMED_JSON` | Body missing/malformed, unknown property, unknown/missing `dist`, wrong value type |
-| 400 | `SCENARIO_ID_MISMATCH` | `PUT` body `scenarioId` differs from the path |
-| 404 | `SCENARIO_NOT_FOUND` | Scenario id not stored (GET / PUT / validate stored) |
+| 400 | `VALIDATION_FAILED` | Bean Validation rejected the request payload (scenario, run request, comparison or snapshot) |
+| 400 | `MALFORMED_JSON` | Body missing/malformed, unknown property, unknown/missing `dist`, wrong value type or invalid enum |
+| 400 | `BAD_REQUEST` | Request parameter could not be converted (e.g. non-numeric `seed`) |
+| 400 | `SCENARIO_ID_MISMATCH` | `PUT /scenarios` body `scenarioId` differs from the path |
+| 400 | `INVALID_RUN_REQUEST` | `POST /sim-runs` with duplicate seeds |
+| 400 | `INVALID_COMPARISON_REQUEST` | `POST /comparisons` with duplicate run ids |
+| 400 | `INVALID_SNAPSHOT_REQUEST` | Snapshot references a run of another scenario |
+| 404 | `SCENARIO_NOT_FOUND` | Scenario id not stored |
+| 404 | `RUN_NOT_FOUND` | Run id not stored (run record, events, comparison, snapshot) |
+| 404 | `RUN_SEED_NOT_FOUND` | Run has no event log for the requested seed |
+| 404 | `SNAPSHOT_NOT_FOUND` | Snapshot id not stored for the scenario |
 | 404 | `NOT_FOUND` | Unknown endpoint |
 | 405 | `METHOD_NOT_ALLOWED` | Method not supported on the path |
 | 409 | `SCENARIO_ALREADY_EXISTS` | `POST /scenarios` with an existing `scenarioId` |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | Request `Content-Type` is not JSON |
-| 500 | `SCENARIO_STORAGE_ERROR` / `INTERNAL_ERROR` | Storage failure or unexpected error |
+| 422 | `SCENARIO_INVALID` | `POST /sim-runs` on a scenario with error-severity rule violations; `details` lists `CODE: message` and `validation` embeds the full `ValidationResult` |
+| 500 | `SCENARIO_STORAGE_ERROR` / `RUN_STORAGE_ERROR` / `SNAPSHOT_STORAGE_ERROR` / `INTERNAL_ERROR` | Storage failure or unexpected error |
 
-#### Storage
+#### Storage layout
 
-- Directory: `sim.storage.scenario-dir` (env `SIM_SCENARIO_DIR`, default `./data/scenarios`, ignored by git).
-- Layout: one pretty-printed UTF-8 JSON document per scenario at `<scenario-dir>/<scenarioId>.json`; written via a temporary file and an atomic move so readers never see partial documents.
-- The directory is created on first write; existing `*.json` documents are loaded on startup. Unreadable files or files whose name does not match their `scenarioId` are skipped with a warning.
-- Strict JSON binding: unknown properties are rejected (`spring.jackson.deserialization.fail-on-unknown-properties: true`), floats are rejected for integer fields (`accept-float-as-int: false`), optional fields with schema defaults (for example `rotY`, `scale`, `clearance`, `releaseAt`, `priority`, connection `type`/`travelTime`, `warmup`, `detail`) are normalised on deserialization and serialized explicitly; absent optional sections stay absent (`non_null` inclusion).
+All directories are ignored by git (`data/`), created on first write and reloaded on startup; unreadable or mismatching files are skipped with a warning.
+
+| Data | Property / env | Default | Layout |
+| --- | --- | --- | --- |
+| Scenarios | `sim.storage.scenario-dir` / `SIM_SCENARIO_DIR` | `./data/scenarios` | `<dir>/<scenarioId>.json` (pretty-printed, atomic write) |
+| Runs | `sim.storage.run-dir` / `SIM_RUN_DIR` | `./data/runs` | `<dir>/<runId>/run.json` (metadata + per-seed KPIs + aggregate + event refs) and `<dir>/<runId>/events-<seed>.ndjson` |
+| Snapshots | `sim.storage.snapshot-dir` / `SIM_SNAPSHOT_DIR` | `./data/snapshots` | `<dir>/<scenarioId>/<snapshotId>.json` (created once, never modified) |
+
+Strict JSON binding: unknown properties are rejected (`spring.jackson.deserialization.fail-on-unknown-properties: true`), floats are rejected for integer fields (`accept-float-as-int: false`), optional fields with schema defaults (`rotY`, `scale`, `clearance`, `releaseAt`, `priority`, connection `type`/`travelTime`, `warmup`, `detail`) are normalised on deserialization and serialized explicitly; absent optional fields stay absent (`non_null` inclusion).
 
 ---
 
@@ -144,19 +366,26 @@ virtual-path-sim/
 ├── contracts/
 │   ├── schemas/            # 4 JSON Schemas (Draft 2020-12)
 │   ├── examples/           # 3 sample scenarios + event log + validation results + feasibility report
-│   └── tests/              # pytest contract tests
+│   └── tests/              # pytest contract tests (43)
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
-│   │   ├── api/            # SystemController, ScenarioController, ScenarioSummary, ApiError, ApiExceptionHandler
+│   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot controllers; ApiError; ApiExceptionHandler
+│   │   ├── common/         # UtcClock (yyyy-MM-dd'T'HH:mm:ss.SSS'Z')
+│   │   ├── des/            # DesKernel, DeterministicRng, DistributionSampler, SimEvent, SimEventJson, SimKpi, StationKpi, BottleneckRank, SimulationResult
+│   │   ├── run/            # SimRunService, ComparisonService, FileRunStore, KpiAggregator, run/comparison records, exceptions
 │   │   ├── scenario/       # Scenario v1 records + distributions, ScenarioStore, FileScenarioStore, exceptions
-│   │   └── validation/     # ScenarioValidator, Obb (SAT geometry), ValidationResult, Violation, Severity, summary
+│   │   ├── snapshot/       # SnapshotService, FileSnapshotStore, SnapshotRecord, exceptions
+│   │   └── validation/     # ScenarioValidator (17 rules), Obb (SAT geometry), ValidationResult, Violation, Severity, summary
 │   ├── main/resources/application.yml
 │   └── test/java/com/virtualpath/sim/
-│       ├── api/            # SystemControllerTest, ScenarioControllerTest (MockMvc + temp scenario dir)
+│       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest
+│       ├── des/            # DeterministicRngTest, DesKernelTest, EventLogContractTest, DesPerformanceTest
+│       ├── run/            # FileRunStoreTest, KpiAggregatorTest, ComparisonServiceTest
 │       ├── scenario/       # ScenarioJsonTest, FileScenarioStoreTest
-│       ├── validation/     # ScenarioValidatorTest (all rule codes, 3 examples valid), ObbTest
-│       └── support/        # ScenarioTestFiles (example loader / JSON mutators)
+│       ├── snapshot/       # FileSnapshotStoreTest
+│       ├── validation/     # ScenarioValidatorTest (all 17 rules), ObbTest
+│       └── support/        # ScenarioTestFiles (example loader / JSON mutators), TestScenarios (programmatic builder)
 ├── .github/workflows/ci.yml
 ├── pom.xml
 └── README.md / README.zh-CN.md
@@ -167,8 +396,8 @@ virtual-path-sim/
 The overall development plan (M0–M8, schedule, acceptance criteria) lives at [`../DEVELOPMENT_PLAN.md`](../DEVELOPMENT_PLAN.md).
 
 - **M0 (done)**: contracts v1 + example fixtures + service skeleton + CI
-- **M2 (in progress)**: scenario store, rule validation engine and REST API are done; still pending: DES kernel (scheduler, deterministic RNG, entities, KPIs, NDJSON event log), snapshots & A/B comparison API, remaining rules (equipment count vs demand, BOM consistency, process coverage)
-- **M5 / M6**: consumed by the MES scenario workbench, dispatch and exception grading
+- **M2 (done)**: scenario store, 17-rule validation engine, DES kernel, KPIs + NDJSON event log, runs / events / comparisons / snapshots API — nothing left in M2
+- **M3–M8**: other repositories / later milestones (Core scene generation & playback, MES AI workbench, PLC bindings, real-time sync, Vision quality gates)
 
 ## License
 
