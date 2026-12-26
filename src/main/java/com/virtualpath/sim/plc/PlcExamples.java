@@ -23,7 +23,9 @@ public final class PlcExamples {
             "start-stop-self-hold.json",
             "counter-batch.json",
             "vision-recipe-handshake.json",
-            "cylinder-vision-sort.json");
+            "cylinder-vision-sort.json",
+            "closed-loop-cylinder-sort.json",
+            "closed-loop-conveyor-count.json");
 
     private final Map<String, PlcScenario> scenarios;
 

@@ -2,10 +2,15 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://virtual-path.github.io/virtual-path-sim/contracts/schemas/plc-scenario.v1.schema.json",
   "title": "Virtual Path PLC Scenario v1",
-  "description": "Deterministic scan-cycle PLC scenario for POST /api/v1/plc/scenarios/run: a ladder program (contacts, comparison contacts on DB words/bytes/dwords, COIL/SET/RESET outputs, TON/TOF timers, CTU counters) plus timed I/O and data block stimuli. Cross-field limits (event time and pulse end <= durationMs, atMs / scanCycleMs scan cap, unique rung/timer/counter names, timer and counter names required per kind) are enforced by the service validator and reported as 400 INVALID_PLC_SCENARIO with details.",
+  "description": "Deterministic scan-cycle PLC scenario for POST /api/v1/plc/scenarios/run: a ladder program (contacts, comparison contacts on DB words/bytes/dwords, COIL/SET/RESET outputs, TON/TOF timers, CTU counters), timed I/O and data block stimuli, and an optional closed-loop plant (double-acting cylinders, vision station, conveyor) whose devices read PLC outputs and drive sensor/result bits each scan. Cross-field limits (event time and pulse end <= durationMs, atMs / scanCycleMs scan cap, unique rung/timer/counter/device names, unique plant-written bits, timer and counter names required per kind, operand width bounds) are enforced by the service validator and reported as 400 INVALID_PLC_SCENARIO with details.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "name", "durationMs", "program"],
+  "required": [
+    "schemaVersion",
+    "name",
+    "durationMs",
+    "program"
+  ],
   "properties": {
     "schemaVersion": {
       "const": "1.0",
@@ -44,6 +49,9 @@
       "items": {
         "$ref": "#/$defs/event"
       }
+    },
+    "plant": {
+      "$ref": "#/$defs/plant"
     }
   },
   "$defs": {
@@ -80,7 +88,9 @@
     "condition": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["address"],
+      "required": [
+        "address"
+      ],
       "properties": {
         "address": {
           "$ref": "#/$defs/conditionAddress"
@@ -90,7 +100,14 @@
           "description": "Inverts the contact (NC) or the comparison result when true. Default false."
         },
         "op": {
-          "enum": ["==", "!=", "<", "<=", ">", ">="],
+          "enum": [
+            "==",
+            "!=",
+            "<",
+            "<=",
+            ">",
+            ">="
+          ],
           "description": "Comparison operator. Required for numeric DB addresses, forbidden for bit addresses."
         },
         "value": {
@@ -103,7 +120,9 @@
       "allOf": [
         {
           "if": {
-            "required": ["address"],
+            "required": [
+              "address"
+            ],
             "properties": {
               "address": {
                 "pattern": "^%?(?:(?:[MIQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$"
@@ -117,7 +136,10 @@
             }
           },
           "else": {
-            "required": ["op", "value"]
+            "required": [
+              "op",
+              "value"
+            ]
           }
         }
       ]
@@ -128,10 +150,17 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "address"],
+          "required": [
+            "kind",
+            "address"
+          ],
           "properties": {
             "kind": {
-              "enum": ["COIL", "SET", "RESET"]
+              "enum": [
+                "COIL",
+                "SET",
+                "RESET"
+              ]
             },
             "address": {
               "$ref": "#/$defs/outputBitAddress"
@@ -141,10 +170,18 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "address", "name", "presetMs"],
+          "required": [
+            "kind",
+            "address",
+            "name",
+            "presetMs"
+          ],
           "properties": {
             "kind": {
-              "enum": ["TON", "TOF"]
+              "enum": [
+                "TON",
+                "TOF"
+              ]
             },
             "address": {
               "$ref": "#/$defs/outputBitAddress"
@@ -163,7 +200,12 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "address", "name", "preset"],
+          "required": [
+            "kind",
+            "address",
+            "name",
+            "preset"
+          ],
           "properties": {
             "kind": {
               "const": "CTU"
@@ -191,7 +233,11 @@
     "rung": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "conditions", "output"],
+      "required": [
+        "id",
+        "conditions",
+        "output"
+      ],
       "properties": {
         "id": {
           "$ref": "#/$defs/identifier"
@@ -230,7 +276,10 @@
     "program": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "rungs"],
+      "required": [
+        "id",
+        "rungs"
+      ],
       "properties": {
         "id": {
           "$ref": "#/$defs/identifier"
@@ -256,7 +305,11 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["atMs", "kind", "address"],
+          "required": [
+            "atMs",
+            "kind",
+            "address"
+          ],
           "properties": {
             "atMs": {
               "type": "integer",
@@ -264,7 +317,10 @@
               "maximum": 3600000
             },
             "kind": {
-              "enum": ["SET_BIT", "CLEAR_BIT"]
+              "enum": [
+                "SET_BIT",
+                "CLEAR_BIT"
+              ]
             },
             "address": {
               "$ref": "#/$defs/externalBitAddress"
@@ -274,7 +330,12 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["atMs", "kind", "address", "durationMs"],
+          "required": [
+            "atMs",
+            "kind",
+            "address",
+            "durationMs"
+          ],
           "properties": {
             "atMs": {
               "type": "integer",
@@ -298,7 +359,12 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["atMs", "kind", "address", "value"],
+          "required": [
+            "atMs",
+            "kind",
+            "address",
+            "value"
+          ],
           "properties": {
             "atMs": {
               "type": "integer",
@@ -316,6 +382,182 @@
               "minimum": 0,
               "maximum": 4294967295,
               "description": "Unsigned value; must fit the operand type (byte 0..255, word 0..65535, dword 0..4294967295)."
+            }
+          }
+        }
+      ]
+    },
+    "plantReadBit": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[MQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$",
+      "description": "Output bit read by a plant device: Qn.b, Mn.b or DBn.DBXk.b (inputs In.b are driven by the plant and cannot be read)."
+    },
+    "plantWriteBit": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[IM][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$",
+      "description": "Sensor / result bit written by a plant device: In.b, Mn.b or DBn.DBXk.b (Qn.b outputs are driven by the program)."
+    },
+    "plant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "devices"
+      ],
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Optional seed for jitter and PASS/NG decisions (default 0). Each device derives an independent stream from (program.id, seed, device.id)."
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/plantDevice"
+          }
+        }
+      }
+    },
+    "plantDevice": {
+      "description": "Closed-loop plant device; fields are kind-specific and only the fields of the selected kind may be present.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "kind",
+            "extendOutput",
+            "extendedInput",
+            "retractedInput",
+            "strokeMs"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "kind": {
+              "const": "CYLINDER"
+            },
+            "extendOutput": {
+              "$ref": "#/$defs/plantReadBit"
+            },
+            "retractOutput": {
+              "$ref": "#/$defs/plantReadBit"
+            },
+            "extendedInput": {
+              "$ref": "#/$defs/plantWriteBit"
+            },
+            "retractedInput": {
+              "$ref": "#/$defs/plantWriteBit"
+            },
+            "strokeMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000
+            },
+            "retractMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000
+            },
+            "strokeJitterMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60000
+            },
+            "initialPosition": {
+              "enum": [
+                "RETRACTED",
+                "EXTENDED"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "kind",
+            "triggerOutput",
+            "passBit",
+            "ngBit",
+            "inspectionMs"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "kind": {
+              "const": "VISION_STATION"
+            },
+            "triggerOutput": {
+              "$ref": "#/$defs/plantReadBit"
+            },
+            "passBit": {
+              "$ref": "#/$defs/plantWriteBit"
+            },
+            "ngBit": {
+              "$ref": "#/$defs/plantWriteBit"
+            },
+            "inspectionMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            "inspectionJitterMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60000
+            },
+            "passProbability": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "kind",
+            "runOutput",
+            "partSensor",
+            "spacingMs",
+            "presentMs"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "kind": {
+              "const": "CONVEYOR"
+            },
+            "runOutput": {
+              "$ref": "#/$defs/plantReadBit"
+            },
+            "partSensor": {
+              "$ref": "#/$defs/plantWriteBit"
+            },
+            "spacingMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000
+            },
+            "presentMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000
+            },
+            "offsetMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
             }
           }
         }

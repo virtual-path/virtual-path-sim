@@ -170,7 +170,7 @@
 
 ## PLC 场景模拟器（`com.virtualpath.sim.plc`）
 
-在已有产线离散事件仿真（DES，秒级吞吐/瓶颈）之外，新增**毫秒级扫描周期的轻量 PLC 逻辑与场景仿真器**：用一个 JSON 场景描述梯形图程序、定时 I/O 激励与数据块读写，`POST /api/v1/plc/scenarios/run` 确定性地返回最终内存映像、定时器/计数器状态、每个输出的翻转次数与导通时长、以及变化轨迹（trace）。无需硬件或数据库，纯函数式执行（同一场景永远得到相同结果）。
+在已有产线离散事件仿真（DES，秒级吞吐/瓶颈）之外，新增**毫秒级扫描周期的轻量 PLC 逻辑与场景仿真器**：用一个 JSON 场景描述梯形图程序、定时 I/O 激励与数据块读写，`POST /api/v1/plc/scenarios/run` 确定性地返回最终内存映像、定时器/计数器状态、每个输出的翻转次数与导通时长、以及变化轨迹（trace）。场景可选带 `plant` **闭环设备模型**（气缸 / 视觉工位 / 输送带）：PLC 输出驱动设备，设备反过来驱动传感器与结果位，无需再手写传感器时刻，并输出逐设备 `plantStats` 与汇总 `kpis`。无需硬件或数据库，纯函数式执行（同一场景永远得到相同结果）。
 
 - **梯形图**：rung 按顺序执行、输出立即生效（同一次扫描内后面的 rung 能读到前面的线圈）；每条 rung = 串联条件（AND）AND（可选并联分支 OR）→ 输出。
   - 触点：位地址常开/常闭；数值 DB 地址比较（`== != < <= > >=`，`normallyClosed` 对结果取反）。
@@ -185,7 +185,9 @@
   | `start-stop-self-hold` | 启保停自锁回路（启动脉冲 + 停止优先） |
   | `counter-batch` | 光电计数 + CTU 满 3 件亮灯 + 复位 |
   | `vision-recipe-handshake` | Vision `PLC_PROTOCOL.md` 兼容布局：DB1 16 字配方、DB2 告警字、M10.0–M10.3 握手（TON 延时 30ms 完成、NG 分支、TOF 蜂鸣器延时 120ms） |
-  | `cylinder-vision-sort` | 气缸伸出 → 到位 → 视觉触发 → PASS/NG 分拣 → 缩回 → 整轮复位；把 t=520ms 的 `M20.1` 改为 `M20.2` 即 NG 路径 |
+  | `cylinder-vision-sort` | 开环版：气缸伸出 → 到位 → 视觉触发 → PASS/NG 分拣 → 缩回 → 整轮复位（传感器时刻由事件注入）；把 t=520ms 的 `M20.1` 改为 `M20.2` 即 NG 路径 |
+  | `closed-loop-cylinder-sort` | **闭环版**：同一梯形图，双击气缸（200ms 行程）+ 视觉工位（200ms 检测）由 `plant` 驱动，唯一激励是启动按钮脉冲；`passProbability: 0` 即 NG 路径 |
+  | `closed-loop-conveyor-count` | **闭环版**：输送带每 200ms 送一个零件经过光电（遮挡 40ms），CTU 满 3 件亮灯并自动停机，I0.2 复位 |
 
 ```bash
 # 列出并运行内置示例
@@ -195,7 +197,27 @@ curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: ap
 # 返回：outputs / inputs / memoryBits / dataBlocks / timers / counters / outputStats / trace
 ```
 
-契约见 `contracts/schemas/plc-scenario.v1.schema.json` 与 `contracts/examples/plc-scenario-*.json`；校验失败返回 `400 INVALID_PLC_SCENARIO`，`details[]` 逐条给出 JSON 路径。单次运行最多 200000 次扫描、10000 个事件、500 条 rung、100000 条轨迹变化。
+### 闭环设备模型（`plant`）与 KPI
+
+场景可选带 `plant`：设备模型在每个扫描开始时先读**上一扫描写入的 PLC 输出**、按扫描间隔 `dt` 推进物理状态，再写回传感器/结果位；随后才应用定时 `events` 并执行 rung。因此按键、急停仍用 `SET_BIT/PULSE_BIT` 等激励，而传感器/到位/视觉结果全部由设备模型闭环驱动，改行程时间或节拍后时序自动跟随。
+
+| `kind` | 读取（PLC 输出，`Q/M/DBX`） | 写入（传感器/结果位，`I/M/DBX`） | 关键参数与行为 |
+| --- | --- | --- | --- |
+| `CYLINDER` | `extendOutput`（必填）、`retractOutput`（可选） | `extendedInput`、`retractedInput` | `strokeMs`（必填）、`retractMs`（默认同 `strokeMs`）、`strokeJitterMs`（默认 0，按 seed 均匀抖动 `±jitter`，行程 ≥1ms）、`initialPosition`（`RETRACTED` 默认 / `EXTENDED`）。仅一个阀得电才运动；两阀同时得电或都失电时保持（中途为 `STALLED`）；到位传感器只在行程两端为真 |
+| `VISION_STATION` | `triggerOutput` | `passBit`、`ngBit` | `inspectionMs`（必填，可为 0）、`inspectionJitterMs`（默认 0）、`passProbability`（0..1，默认 1.0）。空闲时 trigger 变高 → `BUSY`，检测完成按 RNG 写 PASS 或 NG 结果位（`TRIGGER` 仍为高时保持）；`triggerOutput` 变低时清结果位并回到 `IDLE`；`BUSY` 期间 trigger 变低则中止且不计入统计 |
+| `CONVEYOR` | `runOutput` | `partSensor` | `spacingMs`（必填）、`presentMs`（必填，1..spacingMs）、`offsetMs`（默认 0，0..spacingMs-1）。运行期间每 `spacingMs` 在起始 `presentMs` 内 `partSensor` 为真；停止会清零运行计时并复位相位 |
+
+- **随机与确定性**：`plant.seed`（默认 0）；每个设备用 DES 的 `DeterministicRng` 按 `(program.id, seed, "plant:" + device.id)` 派生独立随机流（不依赖设备顺序与 JDK 版本），同一场景每次运行结果逐字节一致。
+- **结果**：`plantStats[]` 按设备顺序给出最终 `state` 与分类型统计（CYLINDER：`extendCount` / `retractCount` / `movingMs` / `stalledMs`；VISION_STATION：`inspections` / `passCount` / `ngCount` / `yieldRate` / `busyMs`；CONVEYOR：`partsDetected` / `runningMs`）；`kpis` 为汇总 KPI（`cylindersExtended`、`cylindersRetracted`、`cylinderMovingMs`、`cylinderStalledMs`、`inspections`、`passed`、`rejected`、`yieldRate`、`visionBusyMs`、`partsDetected`、`conveyorRunningMs`）。未带 `plant` 的场景不输出这两个字段。
+- **轨迹**：新增 `PLANT` 轨迹条目（`address` = 设备 id，`value` = 状态名，如 `RETRACTED → EXTENDING → EXTENDED → RETRACTING → RETRACTED`、`BUSY → PASS/NG → IDLE`、`RUNNING/STOPPED`）；设备驱动的位变化仍以 `INPUT`/`MEMORY`/`DB` 记录。
+- **校验**：`plant.devices` 1..100 台，设备 id 唯一；每台设备只能出现其 `kind` 的字段；设备读取地址必须在 `Q/M/DBX`，写入地址必须在 `I/M/DBX` 且写位全局唯一（不允许两个字段/设备写同一位）；`presentMs ≤ spacingMs`、`offsetMs < spacingMs` 等由校验器保证。
+
+```bash
+# 闭环示例：只有启动按钮脉冲，气缸行程/到位/视觉检测/结果全部由 plant 模型驱动
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-closed-loop-cylinder-sort.json"
+```
+
+契约见 `contracts/schemas/plc-scenario.v1.schema.json` 与 `contracts/examples/plc-scenario-*.json`；校验失败返回 `400 INVALID_PLC_SCENARIO`，`details[]` 逐条给出 JSON 路径。单次运行最多 200000 次扫描、10000 个事件、500 条 rung、100 台 plant 设备、100000 条轨迹变化。
 
 ---
 
@@ -236,11 +258,13 @@ curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: applicat
 # 5b) PLC 场景模拟：列出内置示例并原样运行（毫秒级扫描周期逻辑仿真）
 curl http://localhost:8090/api/v1/plc/examples
 curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-cylinder-sort.json"
+# 5c) 闭环设备模型示例：只需启动按钮，传感器/到位/视觉结果由 plant 驱动，结果含 plantStats 与 kpis
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-closed-loop-cylinder-sort.json"
 
-# 6) Java 构建与测试（337 个测试，含 50 工位 × 500 工单 × 8h 性能测试与 PLC 场景仿真测试）
+# 6) Java 构建与测试（355 个测试，含 50 工位 × 500 工单 × 8h 性能测试与 PLC 场景/闭环设备模型测试）
 mvn test
 
-# 7) 契约测试（JSON Schema + 示例 fixture，60 个测试）
+# 7) 契约测试（JSON Schema + 示例 fixture，72 个测试）
 py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
@@ -480,24 +504,24 @@ py -3 -m pytest contracts/tests -q
 virtual-path-sim/
 ├── contracts/
 │   ├── schemas/            # 5 份 JSON Schema（Draft 2020-12，含 plc-scenario.v1）
-│   ├── examples/           # 3 套示例方案 + 2 个 PLC 场景 + 事件日志 + 校验结果 + 可行性报告
-│   └── tests/              # pytest 契约测试（60 个）
+│   ├── examples/           # 3 套示例方案 + 4 个 PLC 场景（含 2 个闭环）+ 事件日志 + 校验结果 + 可行性报告
+│   └── tests/              # pytest 契约测试（72 个）
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
 │   │   ├── api/            # System、Scenario、SimRun、Comparison、Snapshot、PlcScenario 控制器；OpenApiConfig；ApiError；ApiExceptionHandler
 │   │   ├── common/         # UtcClock（yyyy-MM-dd'T'HH:mm:ss.SSS'Z'）
 │   │   ├── des/            # DesKernel、DeterministicRng、DistributionSampler、SimEvent、SimEventJson、SimKpi、StationKpi、BottleneckRank、SimulationResult
-│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent、PlcAddress、PlcMemory、PlcValidator、PlcRunner、PlcExamples、PlcScenarioService、PlcRunResult/trace 记录与异常
+│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent、PlcPlant/PlcDevice、PlcAddress、PlcMemory、PlcValidator、PlcRunner、PlcPlantEngine（CYLINDER/VISION_STATION/CONVEYOR + KPI）、PlcExamples、PlcScenarioService、PlcRunResult/PlcPlantStats/PlcKpis/trace 记录与异常
 │   │   ├── run/            # SimRunService、RunSimulator/DesRunSimulator、AsyncRunService、AsyncRunExecutor、EventLogFilter、EventLogStreamer、ComparisonService、FileRunStore、KpiAggregator、运行/对比记录与异常
 │   │   ├── scenario/       # Scenario v1 记录与分布类型、ScenarioStore、FileScenarioStore、异常
 │   │   ├── snapshot/       # SnapshotService、FileSnapshotStore、SnapshotRecord、异常
 │   │   └── validation/     # ScenarioValidator（17 条规则）、Obb（SAT 几何）、ValidationResult、Violation、Severity、summary
-│   ├── main/resources/     # application.yml、plc/examples/*.json（4 个内置 PLC 场景）
+│   ├── main/resources/     # application.yml、plc/examples/*.json（6 个内置 PLC 场景，含 2 个闭环设备模型示例）
 │   └── test/java/com/virtualpath/sim/
 │       ├── api/            # SystemControllerTest、ScenarioControllerTest、SimRunControllerTest、SnapshotControllerTest、SimRunEventsStreamTest、AsyncRunControllerTest、PlcScenarioControllerTest、OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest、DesKernelTest、EventLogContractTest、DesPerformanceTest
-│       ├── plc/            # PlcAddressTest、PlcMemoryTest、PlcValidatorTest、PlcRunnerTest、PlcExamplesTest
+│       ├── plc/            # PlcAddressTest、PlcMemoryTest、PlcValidatorTest、PlcRunnerTest、PlcPlantTest、PlcExamplesTest
 │       ├── run/            # FileRunStoreTest、FileRunStoreAsyncTest、KpiAggregatorTest、ComparisonServiceTest、EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest、FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
@@ -514,7 +538,7 @@ virtual-path-sim/
 
 - **M0（已完成）**：契约 v1 + 示例 fixture + 服务骨架 + CI
 - **M2（已完成）**：方案存储、17 条规则校验引擎、DES 内核、KPI + NDJSON 事件日志、运行/事件/对比/快照 API——M2 无剩余项
-- **PLC 场景模拟器（已完成）**：毫秒级扫描周期梯形图逻辑 + 定时 I/O/DB 激励 + 变化轨迹、4 个内置示例（含 Vision 配方握手与气缸视觉分拣）与 PlcScenario v1 契约——无头、确定性、无需硬件
+- **PLC 场景模拟器（已完成）**：毫秒级扫描周期梯形图逻辑 + 定时 I/O/DB 激励 + 变化轨迹、**闭环设备模型（气缸 / 视觉工位 / 输送带）+ KPI**、6 个内置示例（含 Vision 配方握手、开环与闭环气缸视觉分拣、闭环输送带计数）与 PlcScenario v1 契约——无头、确定性、无需硬件
 - **M3–M8**：其他仓库与后续里程碑（Core 场景生成与回放、MES AI 工作台、PLC 绑定、实时同步、Vision 质量门）
 
 ## 许可证

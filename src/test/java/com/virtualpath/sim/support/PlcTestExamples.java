@@ -22,7 +22,9 @@ public final class PlcTestExamples {
             "start-stop-self-hold",
             "counter-batch",
             "vision-recipe-handshake",
-            "cylinder-vision-sort");
+            "cylinder-vision-sort",
+            "closed-loop-cylinder-sort",
+            "closed-loop-conveyor-count");
 
     private static final ObjectMapper MAPPER = ScenarioTestFiles.mapper();
 

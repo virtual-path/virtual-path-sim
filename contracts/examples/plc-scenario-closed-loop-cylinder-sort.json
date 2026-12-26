@@ -1,0 +1,287 @@
+{
+  "schemaVersion": "1.0",
+  "name": "闭环：气缸伸出 → 视觉检测 → 分拣",
+  "description": "与 cylinder-vision-sort 相同的梯形图，但 I/O 由 plant 设备模型闭环驱动：双击气缸（伸出/缩回各 200ms，带到位传感器）、视觉工位（检测 200ms，passProbability=1.0 默认 PASS）；唯一激励是 t=100ms 的启动按钮脉冲，无需再手写传感器时刻。把 passProbability 改为 0 即 NG 分拣路径（Q0.4 剔除）。",
+  "scanCycleMs": 10,
+  "durationMs": 1000,
+  "program": {
+    "id": "cylinder_vision_sort",
+    "name": "气缸视觉分拣",
+    "rungs": [
+      {
+        "id": "r_start",
+        "comment": "I0.0 启动按钮 → 置位循环运行 Q0.0",
+        "conditions": [
+          {
+            "address": "I0.0"
+          },
+          {
+            "address": "Q0.0",
+            "normallyClosed": true
+          }
+        ],
+        "output": {
+          "kind": "SET",
+          "address": "Q0.0"
+        }
+      },
+      {
+        "id": "r_extend",
+        "comment": "循环运行且气缸在缩回到位 → 置位伸出阀 Q0.1",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "I0.2",
+            "normallyClosed": true
+          },
+          {
+            "address": "Q0.2",
+            "normallyClosed": true
+          }
+        ],
+        "output": {
+          "kind": "SET",
+          "address": "Q0.1"
+        }
+      },
+      {
+        "id": "r_extend_off",
+        "comment": "伸出到位 I0.2 → 复位伸出阀 Q0.1",
+        "conditions": [
+          {
+            "address": "I0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.1"
+        }
+      },
+      {
+        "id": "r_vision_trigger",
+        "comment": "伸出到位且尚无视觉结果 → 输出视觉触发 Q0.5",
+        "conditions": [
+          {
+            "address": "I0.2"
+          },
+          {
+            "address": "M20.1",
+            "normallyClosed": true
+          },
+          {
+            "address": "M20.2",
+            "normallyClosed": true
+          }
+        ],
+        "output": {
+          "kind": "COIL",
+          "address": "Q0.5"
+        }
+      },
+      {
+        "id": "r_pass_lamp",
+        "comment": "视觉 PASS（M20.1）→ 置位合格灯 Q0.3",
+        "conditions": [
+          {
+            "address": "M20.1"
+          }
+        ],
+        "output": {
+          "kind": "SET",
+          "address": "Q0.3"
+        }
+      },
+      {
+        "id": "r_reject",
+        "comment": "视觉 NG（M20.2）→ 置位剔除推杆 Q0.4",
+        "conditions": [
+          {
+            "address": "M20.2"
+          }
+        ],
+        "output": {
+          "kind": "SET",
+          "address": "Q0.4"
+        }
+      },
+      {
+        "id": "r_retract",
+        "comment": "伸出到位且收到 PASS 或 NG 结果 → 置位缩回阀 Q0.2",
+        "conditions": [
+          {
+            "address": "I0.2"
+          },
+          {
+            "address": "Q0.2",
+            "normallyClosed": true
+          }
+        ],
+        "parallel": [
+          [
+            {
+              "address": "M20.1"
+            }
+          ],
+          [
+            {
+              "address": "M20.2"
+            }
+          ]
+        ],
+        "output": {
+          "kind": "SET",
+          "address": "Q0.2"
+        }
+      },
+      {
+        "id": "r_end_pass_lamp",
+        "comment": "缩回到位且循环运行中 → 复位合格灯 Q0.3",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "Q0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.3"
+        }
+      },
+      {
+        "id": "r_end_reject",
+        "comment": "缩回到位且循环运行中 → 复位剔除推杆 Q0.4",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "Q0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.4"
+        }
+      },
+      {
+        "id": "r_end_pass_signal",
+        "comment": "缩回到位且循环运行中 → 清视觉 PASS 结果 M20.1",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "Q0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "M20.1"
+        }
+      },
+      {
+        "id": "r_end_ng_signal",
+        "comment": "缩回到位且循环运行中 → 清视觉 NG 结果 M20.2",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "Q0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "M20.2"
+        }
+      },
+      {
+        "id": "r_end_cycle",
+        "comment": "缩回到位且循环运行中 → 清循环运行 Q0.0",
+        "conditions": [
+          {
+            "address": "Q0.0"
+          },
+          {
+            "address": "I0.1"
+          },
+          {
+            "address": "Q0.2"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.0"
+        }
+      },
+      {
+        "id": "r_end_retract_valve",
+        "comment": "缩回到位 → 复位缩回阀 Q0.2",
+        "conditions": [
+          {
+            "address": "Q0.2"
+          },
+          {
+            "address": "I0.1"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.2"
+        }
+      }
+    ]
+  },
+  "events": [
+    {
+      "atMs": 100,
+      "kind": "PULSE_BIT",
+      "address": "I0.0",
+      "durationMs": 20
+    }
+  ],
+  "plant": {
+    "seed": 42,
+    "devices": [
+      {
+        "id": "cyl1",
+        "kind": "CYLINDER",
+        "extendOutput": "Q0.1",
+        "retractOutput": "Q0.2",
+        "extendedInput": "I0.2",
+        "retractedInput": "I0.1",
+        "strokeMs": 200,
+        "retractMs": 200,
+        "initialPosition": "RETRACTED"
+      },
+      {
+        "id": "cam1",
+        "kind": "VISION_STATION",
+        "triggerOutput": "Q0.5",
+        "passBit": "M20.1",
+        "ngBit": "M20.2",
+        "inspectionMs": 200,
+        "passProbability": 1.0
+      }
+    ]
+  }
+}

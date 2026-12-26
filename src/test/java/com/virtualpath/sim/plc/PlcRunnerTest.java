@@ -364,7 +364,8 @@ class PlcRunnerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "start-stop-self-hold", "counter-batch", "vision-recipe-handshake", "cylinder-vision-sort" })
+    @ValueSource(strings = { "start-stop-self-hold", "counter-batch", "vision-recipe-handshake",
+            "cylinder-vision-sort", "closed-loop-cylinder-sort", "closed-loop-conveyor-count" })
     void examplesAreDeterministicAndSerializeIdentically(String exampleId) throws Exception {
         PlcScenario scenario = PlcTestExamples.scenario(exampleId);
         PlcRunResult first = runner.run(scenario);

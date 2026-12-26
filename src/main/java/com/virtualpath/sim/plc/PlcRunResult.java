@@ -18,7 +18,11 @@ import java.util.Map;
  * @param timers        final state of timer instances sorted by name
  * @param counters      final state of counter instances sorted by name
  * @param outputStats   per-output transition count and total on-time, sorted by address
- * @param trace         ordered change log
+ * @param plantStats    per-device statistics and final state of the closed-loop plant, in device
+ *                      order; omitted when the scenario has no {@code plant}
+ * @param kpis          aggregate plant KPIs; omitted when the scenario has no {@code plant}
+ * @param trace         ordered change log ({@code INPUT}, {@code MEMORY}, {@code DB},
+ *                      {@code OUTPUT} and {@code PLANT} device state changes)
  */
 public record PlcRunResult(
         String schemaVersion,
@@ -33,5 +37,7 @@ public record PlcRunResult(
         List<PlcTimerState> timers,
         List<PlcCounterState> counters,
         List<PlcOutputStats> outputStats,
+        List<PlcPlantStats> plantStats,
+        PlcKpis kpis,
         List<PlcTraceEvent> trace) {
 }

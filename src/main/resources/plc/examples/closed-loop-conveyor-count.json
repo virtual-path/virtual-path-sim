@@ -1,0 +1,96 @@
+{
+  "schemaVersion": "1.0",
+  "name": "闭环：输送带计数 → 满 3 件停机",
+  "description": "输送带设备 conv1 在 Q0.0 运行时每 200ms 送一个零件经过光电传感器 I0.1（遮挡 40ms）；CTU 计满 3 件点亮 Q0.1 并自动停输送带；t=600ms 按复位按钮 I0.2 清零计数与满料灯。",
+  "scanCycleMs": 10,
+  "durationMs": 700,
+  "program": {
+    "id": "conveyor_batch",
+    "name": "输送带批次计数",
+    "rungs": [
+      {
+        "id": "r_run",
+        "comment": "启保停：I0.0 启动，I0.2 常闭停止，Q0.0 输送带运行",
+        "conditions": [
+          {
+            "address": "I0.2",
+            "normallyClosed": true
+          }
+        ],
+        "parallel": [
+          [
+            {
+              "address": "I0.0"
+            }
+          ],
+          [
+            {
+              "address": "Q0.0"
+            }
+          ]
+        ],
+        "output": {
+          "kind": "COIL",
+          "address": "Q0.0"
+        }
+      },
+      {
+        "id": "r_count",
+        "comment": "光电 I0.1 上升沿计数，满 3 件 Q0.1 满料灯亮，I0.2 复位",
+        "conditions": [
+          {
+            "address": "I0.1"
+          }
+        ],
+        "output": {
+          "kind": "CTU",
+          "name": "C_Parts",
+          "preset": 3,
+          "address": "Q0.1",
+          "resetAddress": "I0.2"
+        }
+      },
+      {
+        "id": "r_stop_full",
+        "comment": "满料 → 停止输送带 Q0.0",
+        "conditions": [
+          {
+            "address": "Q0.1"
+          }
+        ],
+        "output": {
+          "kind": "RESET",
+          "address": "Q0.0"
+        }
+      }
+    ]
+  },
+  "events": [
+    {
+      "atMs": 50,
+      "kind": "PULSE_BIT",
+      "address": "I0.0",
+      "durationMs": 20
+    },
+    {
+      "atMs": 600,
+      "kind": "PULSE_BIT",
+      "address": "I0.2",
+      "durationMs": 20
+    }
+  ],
+  "plant": {
+    "seed": 1,
+    "devices": [
+      {
+        "id": "conv1",
+        "kind": "CONVEYOR",
+        "runOutput": "Q0.0",
+        "partSensor": "I0.1",
+        "spacingMs": 200,
+        "presentMs": 40,
+        "offsetMs": 0
+      }
+    ]
+  }
+}

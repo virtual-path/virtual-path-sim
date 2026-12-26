@@ -342,4 +342,151 @@ class PlcValidatorTest {
         assertEquals("PLC scenario validation failed.", ex.getMessage());
         assertEquals(2, ex.details().size());
     }
+
+    private static List<String> plantErrors(ObjectNode node) {
+        return PlcValidator.validate(PlcTestExamples.toScenario(node));
+    }
+
+    @Test
+    void rejectsInvalidPlantEnvelopeAndDevices() {
+        ObjectNode empty = PlcTestExamples.node("closed-loop-cylinder-sort");
+        empty.with("plant").putArray("devices");
+        assertHasError(plantErrors(empty), "plant.devices: must contain at least one device.");
+
+        ObjectNode seed = PlcTestExamples.node("closed-loop-cylinder-sort");
+        seed.with("plant").put("seed", -1);
+        assertHasError(plantErrors(seed), "plant.seed: must be in 0..2147483647.");
+
+        ObjectNode badKind = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) badKind.at("/plant/devices/0")).put("kind", "ROBOT");
+        assertHasError(plantErrors(badKind), "plant.devices[0].kind: must be one of CYLINDER, VISION_STATION, CONVEYOR.");
+
+        ObjectNode duplicateId = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) duplicateId.at("/plant/devices/1")).put("id", "cyl1");
+        assertHasError(plantErrors(duplicateId), "duplicate device id 'cyl1'.");
+
+        ObjectNode cylinderWithVisionField = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) cylinderWithVisionField.at("/plant/devices/0")).put("triggerOutput", "Q0.9");
+        assertHasError(plantErrors(cylinderWithVisionField),
+                "plant.devices[0].triggerOutput: not allowed for CYLINDER.");
+
+        ObjectNode visionWithCylinderField = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) visionWithCylinderField.at("/plant/devices/1")).put("strokeMs", 100);
+        assertHasError(plantErrors(visionWithCylinderField),
+                "plant.devices[1].strokeMs: not allowed for VISION_STATION.");
+    }
+
+    @Test
+    void rejectsInvalidCylinderAndVisionDevices() {
+        ObjectNode missingStroke = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) missingStroke.at("/plant/devices/0")).remove("strokeMs");
+        assertHasError(plantErrors(missingStroke), "plant.devices[0].strokeMs: must not be null.");
+
+        ObjectNode zeroStroke = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) zeroStroke.at("/plant/devices/0")).put("strokeMs", 0);
+        assertHasError(plantErrors(zeroStroke), "plant.devices[0].strokeMs: must be in 1..3600000.");
+
+        ObjectNode bigJitter = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) bigJitter.at("/plant/devices/0")).put("strokeJitterMs", 60001);
+        assertHasError(plantErrors(bigJitter), "plant.devices[0].strokeJitterMs: must be in 0..60000.");
+
+        ObjectNode badPosition = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) badPosition.at("/plant/devices/0")).put("initialPosition", "UP");
+        assertHasError(plantErrors(badPosition),
+                "plant.devices[0].initialPosition: must be RETRACTED or EXTENDED.");
+
+        ObjectNode readFromInput = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) readFromInput.at("/plant/devices/0")).put("extendOutput", "I0.0");
+        assertHasError(plantErrors(readFromInput),
+                "plant.devices[0].extendOutput: must be a bit address in Q, M or DB (In.b is driven by the plant).");
+
+        ObjectNode writeToOutput = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) writeToOutput.at("/plant/devices/0")).put("extendedInput", "Q0.0");
+        assertHasError(plantErrors(writeToOutput),
+                "plant.devices[0].extendedInput: must be a bit address in I, M or DB (Qn.b is driven by the program).");
+
+        ObjectNode sameValves = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) sameValves.at("/plant/devices/0")).put("retractOutput", "Q0.1");
+        assertHasError(plantErrors(sameValves), "plant.devices[0].retractOutput: must differ from extendOutput.");
+
+        ObjectNode sameSensors = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) sameSensors.at("/plant/devices/0")).put("retractedInput", "I0.2");
+        assertHasError(plantErrors(sameSensors), "plant.devices[0].retractedInput: must differ from extendedInput.");
+
+        ObjectNode sameResults = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) sameResults.at("/plant/devices/1")).put("ngBit", "M20.1");
+        assertHasError(plantErrors(sameResults), "plant.devices[1].ngBit: must differ from passBit.");
+
+        ObjectNode sharedBit = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) sharedBit.at("/plant/devices/1")).put("passBit", "I0.1");
+        assertHasError(plantErrors(sharedBit),
+                "plant.devices[1].passBit: bit I0.1 is already written by plant.devices[0].retractedInput.");
+
+        ObjectNode badProbability = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) badProbability.at("/plant/devices/1")).put("passProbability", 1.5);
+        assertHasError(plantErrors(badProbability), "plant.devices[1].passProbability: must be in 0..1.");
+
+        ObjectNode negativeInspection = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) negativeInspection.at("/plant/devices/1")).put("inspectionMs", -1);
+        assertHasError(plantErrors(negativeInspection), "plant.devices[1].inspectionMs: must be in 0..3600000.");
+
+        ObjectNode bigInspectionJitter = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) bigInspectionJitter.at("/plant/devices/1")).put("inspectionJitterMs", 60001);
+        assertHasError(plantErrors(bigInspectionJitter),
+                "plant.devices[1].inspectionJitterMs: must be in 0..60000.");
+
+        ObjectNode triggerFromInput = PlcTestExamples.node("closed-loop-cylinder-sort");
+        ((ObjectNode) triggerFromInput.at("/plant/devices/1")).put("triggerOutput", "I0.0");
+        assertHasError(plantErrors(triggerFromInput),
+                "plant.devices[1].triggerOutput: must be a bit address in Q, M or DB (In.b is driven by the plant).");
+    }
+
+    private static ObjectNode conveyorScenario(String deviceJson) {
+        String quoted = """
+                { 'schemaVersion': '1.0', 'name': 'conv', 'durationMs': 500, 'scanCycleMs': 10,
+                  'program': { 'id': 'p', 'rungs': [
+                    { 'id': 'r1', 'conditions': [ { 'address': 'I0.0' } ],
+                      'output': { 'kind': 'COIL', 'address': 'Q0.0' } } ] },
+                  'plant': { 'devices': [ %s ] } }
+                """.formatted(deviceJson).replace('\'', '"');
+        return ScenarioTestFiles.json(quoted);
+    }
+
+    @Test
+    void validatesConveyorDeviceFields() {
+        assertEquals(List.of(), plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'I0.1',
+                  'spacingMs': 200, 'presentMs': 40, 'offsetMs': 0 }
+                """)));
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'I0.1',
+                  'spacingMs': 200, 'presentMs': 201 }
+                """)), "plant.devices[0].presentMs: must be <= spacingMs (200).");
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'I0.1',
+                  'spacingMs': 200, 'presentMs': 40, 'offsetMs': 200 }
+                """)), "plant.devices[0].offsetMs: must be < spacingMs (200).");
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'I0.1',
+                  'presentMs': 40 }
+                """)), "plant.devices[0].spacingMs: must not be null.");
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'I0.0', 'partSensor': 'I0.1',
+                  'spacingMs': 200, 'presentMs': 40 }
+                """)), "plant.devices[0].runOutput: must be a bit address in Q, M or DB (In.b is driven by the plant).");
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'Q0.1',
+                  'spacingMs': 200, 'presentMs': 40 }
+                """)), "plant.devices[0].partSensor: must be a bit address in I, M or DB (Qn.b is driven by the program).");
+
+        assertHasError(plantErrors(conveyorScenario("""
+                { 'id': 'conv', 'kind': 'CONVEYOR', 'runOutput': 'Q0.0', 'partSensor': 'I0.1',
+                  'spacingMs': 200, 'presentMs': 40, 'inspectionMs': 10 }
+                """)), "plant.devices[0].inspectionMs: not allowed for CONVEYOR.");
+    }
 }

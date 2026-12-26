@@ -20,6 +20,8 @@
 | `examples/feasibility-report.json` | 可行性报告示例 |
 | `examples/plc-scenario-cylinder-sort.json` | 示例 PLC 场景：气缸伸出 → 视觉检测 → 分拣 |
 | `examples/plc-scenario-vision-handshake.json` | 示例 PLC 场景：Vision 配方握手（DB1/DB2/M10 布局） |
+| `examples/plc-scenario-closed-loop-cylinder-sort.json` | 示例 PLC 场景（闭环）：气缸 + 视觉工位设备模型驱动的分拣单元 |
+| `examples/plc-scenario-closed-loop-conveyor-count.json` | 示例 PLC 场景（闭环）：输送带送料 + 光电计数 + 满料停机 |
 | `tests/test_contracts.py` | Schema 校验与正反例契约测试 |
 
 ## 统一约定
@@ -96,6 +98,13 @@
 - 激励：`SET_BIT`/`CLEAR_BIT`（I/M/DBX 位）、`PULSE_BIT`（+`durationMs`，脉冲须在 `durationMs` 内结束）、`WRITE_VALUE`（数值 DB 地址 + `value`）；每个激励在首个 ≥ `atMs` 的扫描前生效。
 - 跨字段约束（`atMs`/脉冲 ≤ `durationMs`、扫描数 ≤ 200000、rung/定时器/计数器名称唯一、类型限幅等）由服务校验器保证，违规返回 `400 INVALID_PLC_SCENARIO` 与 `details[]`。
 
+- 闭环设备模型 `plant`（可选）：`seed`（0..2147483647，默认 0）+ `devices[]`（1..100）。`kind` 三选一且只允许该类型的字段：
+  - `CYLINDER`：`extendOutput`（必填）/ `retractOutput`（可选，读 `Q/M/DBX`）、`extendedInput` / `retractedInput`（写 `I/M/DBX`）、`strokeMs`（必填）、`retractMs`、`strokeJitterMs`（0..60000）、`initialPosition`（`RETRACTED`/`EXTENDED`）。
+  - `VISION_STATION`：`triggerOutput`（读）、`passBit` / `ngBit`（写）、`inspectionMs`（>=0）、`inspectionJitterMs`、`passProbability`（0..1）。
+  - `CONVEYOR`：`runOutput`（读）、`partSensor`（写）、`spacingMs`、`presentMs`、`offsetMs`。
+  - 设备读取地址须为 `Q/M/DBX`，写入地址须为 `I/M/DBX` 且全局唯一；`presentMs <= spacingMs`、`offsetMs < spacingMs`、`retractOutput != extendOutput` 等跨字段约束由服务校验器保证。
+- 填写了 `plant` 的示例：`examples/plc-scenario-closed-loop-cylinder-sort.json`、`examples/plc-scenario-closed-loop-conveyor-count.json`。
+
 ## 版本规则
 
 - 只**新增可选字段**、放宽描述 → 保持同一主版本 `schemaVersion: "1.0"`。
@@ -110,4 +119,4 @@ py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
 
-测试覆盖：Schema 自身合法性（Draft 2020-12）与 `$id` 稳定性；全部示例通过校验；示例方案内部引用完整性（route/connection/order 引用的工位与产品存在）；事件日志时间非递减；Scenario / SimEvent / ValidationResult / FeasibilityReport / PLC Scenario 的各类反例（缺字段、未知字段、越界、非法枚举、`valid=true` 携带 error、PLC 输出写入输入位、PULSE 缺时长等）均被拒绝。
+测试覆盖：Schema 自身合法性（Draft 2020-12）与 `$id` 稳定性；全部示例通过校验；示例方案内部引用完整性（route/connection/order 引用的工位与产品存在）；事件日志时间非递减；Scenario / SimEvent / ValidationResult / FeasibilityReport / PLC Scenario 的各类反例（缺字段、未知字段、越界、非法枚举、`valid=true` 携带 error、PLC 输出写入输入位、PULSE 缺时长、plant 设备类型/字段不匹配、设备读输入位或写输出位、seed 为负等）均被拒绝。

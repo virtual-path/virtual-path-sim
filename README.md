@@ -170,7 +170,7 @@ Detail filtering never changes KPI values, only `eventCount` and the log itself.
 
 ## PLC scenario simulator (`com.virtualpath.sim.plc`)
 
-Alongside the plant-level discrete-event simulation (DES, seconds-scale throughput / bottlenecks), the service now ships a **lightweight millisecond scan-cycle PLC logic and scenario simulator**: one JSON document describes a ladder program, timed I/O stimuli and data block writes; `POST /api/v1/plc/scenarios/run` deterministically returns the final memory image, timer/counter states, per-output transition count and on-time, and the ordered change trace. No hardware or database is involved and runs are pure functions (the same scenario always yields the same result).
+Alongside the plant-level discrete-event simulation (DES, seconds-scale throughput / bottlenecks), the service now ships a **lightweight millisecond scan-cycle PLC logic and scenario simulator**: one JSON document describes a ladder program, timed I/O stimuli and data block writes; `POST /api/v1/plc/scenarios/run` deterministically returns the final memory image, timer/counter states, per-output transition count and on-time, and the ordered change trace. A scenario may include an optional `plant` **closed-loop device model** (cylinders / vision station / conveyor): PLC outputs drive the devices which in turn drive sensor and result bits, replacing hand-timed sensor events and adding per-device `plantStats` plus aggregate `kpis`. No hardware or database is involved and runs are pure functions (the same scenario always yields the same result).
 
 - **Ladder program**: rungs execute in order with immediate output effect (a later rung can read a coil written by an earlier one in the same scan); each rung = series conditions (AND) AND (optional parallel OR branches) -> output.
   - Contacts: NO/NC bit contacts; numeric DB comparison contacts (`== != < <= > >=`, `normallyClosed` inverts the result).
@@ -185,7 +185,9 @@ Alongside the plant-level discrete-event simulation (DES, seconds-scale throughp
   | `start-stop-self-hold` | Start/hold/stop self-hold latch (start pulse, stop priority) |
   | `counter-batch` | Photo-eye counting + CTU batch-full lamp at 3 parts + reset |
   | `vision-recipe-handshake` | Vision `PLC_PROTOCOL.md` compatible layout: DB1 16-word recipe, DB2 alarm word, M10.0-M10.3 handshake (TON 30 ms complete, NG branch, TOF 120 ms buzzer hold) |
-  | `cylinder-vision-sort` | Cylinder extend -> extended sensor -> vision trigger -> PASS/NG sort -> retract -> cycle reset; swap `M20.1` for `M20.2` at t=520 ms for the NG path |
+  | `cylinder-vision-sort` | Open-loop version: cylinder extend -> extended sensor -> vision trigger -> PASS/NG sort -> retract -> cycle reset (sensor timings injected as events); swap `M20.1` for `M20.2` at t=520 ms for the NG path |
+  | `closed-loop-cylinder-sort` | **Closed-loop version**: same ladder, double-acting cylinder (200 ms stroke) + vision station (200 ms inspection) driven by `plant`; the only stimulus is a start-button pulse; `passProbability: 0` gives the NG path |
+  | `closed-loop-conveyor-count` | **Closed-loop version**: conveyor feeds a part through the photo-eye every 200 ms (40 ms present); CTU lights the batch-full lamp at 3 parts and stops the conveyor; I0.2 resets |
 
 ```bash
 # List and run a built-in example
@@ -195,7 +197,27 @@ curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: ap
 # Response: outputs / inputs / memoryBits / dataBlocks / timers / counters / outputStats / trace
 ```
 
-Contract: `contracts/schemas/plc-scenario.v1.schema.json` and `contracts/examples/plc-scenario-*.json`; validation failures return `400 INVALID_PLC_SCENARIO` with every problem in `details[]`. A run is capped at 200000 scans, 10000 events, 500 rungs and 100000 trace changes.
+### Closed-loop plant model (`plant`) and KPIs
+
+A scenario may include an optional `plant`. At the start of every scan the plant devices first read the PLC outputs written by the **previous** scan, advance their physical state by the scan interval `dt`, and write back sensor / result bits; only then are timed `events` applied and the rungs evaluated. Pushbuttons and e-stops therefore stay as stimuli (`SET_BIT` / `PULSE_BIT` ...), while end sensors and vision results are driven closed-loop by the plant — change the stroke time or cycle rate and the timing follows automatically.
+
+| `kind` | Reads (PLC output, `Q/M/DBX`) | Writes (sensor / result bit, `I/M/DBX`) | Parameters and behaviour |
+| --- | --- | --- | --- |
+| `CYLINDER` | `extendOutput` (required), `retractOutput` (optional) | `extendedInput`, `retractedInput` | `strokeMs` (required), `retractMs` (defaults to `strokeMs`), `strokeJitterMs` (default 0; seeded uniform `±jitter`, travel >= 1 ms), `initialPosition` (`RETRACTED` default / `EXTENDED`). Moves only while exactly one valve is energised; both or neither energised holds position (mid-stroke becomes `STALLED`); end sensors are true only at the ends |
+| `VISION_STATION` | `triggerOutput` | `passBit`, `ngBit` | `inspectionMs` (required, may be 0), `inspectionJitterMs` (default 0), `passProbability` (0..1, default 1.0). A high trigger starts `BUSY` from `IDLE`; completion writes PASS or NG by RNG and holds it while the trigger stays high; a low trigger clears the result bits and returns to `IDLE`; dropping the trigger during `BUSY` aborts without counting |
+| `CONVEYOR` | `runOutput` | `partSensor` | `spacingMs` (required), `presentMs` (required, 1..spacingMs), `offsetMs` (default 0, 0..spacingMs-1). While running, `partSensor` is true for the first `presentMs` of every `spacingMs` period; stopping resets the run timer and phase |
+
+- **Randomness & determinism**: `plant.seed` (default 0); each device draws from its own DES `DeterministicRng` stream keyed by `(program.id, seed, "plant:" + device.id)` (independent of device order and JDK version), so the same scenario always yields byte-identical runs.
+- **Results**: `plantStats[]` in device order with the final `state` and kind-specific statistics (CYLINDER: `extendCount` / `retractCount` / `movingMs` / `stalledMs`; VISION_STATION: `inspections` / `passCount` / `ngCount` / `yieldRate` / `busyMs`; CONVEYOR: `partsDetected` / `runningMs`); `kpis` aggregates them (`cylindersExtended`, `cylindersRetracted`, `cylinderMovingMs`, `cylinderStalledMs`, `inspections`, `passed`, `rejected`, `yieldRate`, `visionBusyMs`, `partsDetected`, `conveyorRunningMs`). Scenarios without a plant omit both fields.
+- **Trace**: new `PLANT` entries (`address` = device id, `value` = state name such as `RETRACTED -> EXTENDING -> EXTENDED -> RETRACTING -> RETRACTED`, `BUSY -> PASS/NG -> IDLE`, `RUNNING/STOPPED`); plant-driven bit changes are still traced as `INPUT` / `MEMORY` / `DB`.
+- **Validation**: `plant.devices` holds 1..100 devices with unique ids; only the fields of the selected `kind` are allowed; device read addresses must be `Q/M/DBX`, write addresses must be `I/M/DBX` and globally unique across plant write fields (no two fields/devices may write the same bit); `presentMs <= spacingMs`, `offsetMs < spacingMs` and the other cross-field limits are enforced by the validator.
+
+```bash
+# Closed-loop example: only a start-button pulse; stroke, end sensors, inspection and result are driven by the plant
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-closed-loop-cylinder-sort.json"
+```
+
+Contract: `contracts/schemas/plc-scenario.v1.schema.json` and `contracts/examples/plc-scenario-*.json`; validation failures return `400 INVALID_PLC_SCENARIO` with every problem in `details[]`. A run is capped at 200000 scans, 10000 events, 500 rungs, 100 plant devices and 100000 trace changes.
 
 ---
 
@@ -236,11 +258,13 @@ curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: applicat
 # 5b) PLC scenario simulator: list built-in examples and run one unchanged (millisecond scan-cycle logic simulation)
 curl http://localhost:8090/api/v1/plc/examples
 curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-cylinder-sort.json"
+# 5c) Closed-loop plant example: only a start pulse; sensors, end positions and vision result are driven by the plant (plantStats + kpis in the response)
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-closed-loop-cylinder-sort.json"
 
-# 6) Java build and tests (337 tests; includes the 50 stations x 500 orders x 8 h performance check and PLC scenario tests)
+# 6) Java build and tests (355 tests; includes the 50 stations x 500 orders x 8 h performance check and PLC scenario / closed-loop plant tests)
 mvn test
 
-# 7) Contract tests (JSON Schema + example fixtures, 60 tests)
+# 7) Contract tests (JSON Schema + example fixtures, 72 tests)
 py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
@@ -480,24 +504,24 @@ Strict JSON binding: unknown properties are rejected (`spring.jackson.deserializ
 virtual-path-sim/
 ├── contracts/
 │   ├── schemas/            # 5 JSON Schemas (Draft 2020-12, including plc-scenario.v1)
-│   ├── examples/           # 3 sample scenarios + 2 PLC scenarios + event log + validation results + feasibility report
-│   └── tests/              # pytest contract tests (60)
+│   ├── examples/           # 3 sample scenarios + 4 PLC scenarios (2 closed-loop) + event log + validation results + feasibility report
+│   └── tests/              # pytest contract tests (72)
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
 │   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot, PlcScenario controllers; OpenApiConfig; ApiError; ApiExceptionHandler
 │   │   ├── common/         # UtcClock (yyyy-MM-dd'T'HH:mm:ss.SSS'Z')
 │   │   ├── des/            # DesKernel, DeterministicRng, DistributionSampler, SimEvent, SimEventJson, SimKpi, StationKpi, BottleneckRank, SimulationResult
-│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent, PlcAddress, PlcMemory, PlcValidator, PlcRunner, PlcExamples, PlcScenarioService, PlcRunResult/trace records and exceptions
+│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent, PlcPlant/PlcDevice, PlcAddress, PlcMemory, PlcValidator, PlcRunner, PlcPlantEngine (CYLINDER/VISION_STATION/CONVEYOR + KPIs), PlcExamples, PlcScenarioService, PlcRunResult/PlcPlantStats/PlcKpis/trace records and exceptions
 │   │   ├── run/            # SimRunService, RunSimulator/DesRunSimulator, AsyncRunService, AsyncRunExecutor, EventLogFilter, EventLogStreamer, ComparisonService, FileRunStore, KpiAggregator, run/comparison records, exceptions
 │   │   ├── scenario/       # Scenario v1 records + distributions, ScenarioStore, FileScenarioStore, exceptions
 │   │   ├── snapshot/       # SnapshotService, FileSnapshotStore, SnapshotRecord, exceptions
 │   │   └── validation/     # ScenarioValidator (17 rules), Obb (SAT geometry), ValidationResult, Violation, Severity, summary
-│   ├── main/resources/     # application.yml, plc/examples/*.json (4 built-in PLC scenarios)
+│   ├── main/resources/     # application.yml, plc/examples/*.json (6 built-in PLC scenarios, including 2 closed-loop plant examples)
 │   └── test/java/com/virtualpath/sim/
 │       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest, SimRunEventsStreamTest, AsyncRunControllerTest, PlcScenarioControllerTest, OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest, DesKernelTest, EventLogContractTest, DesPerformanceTest
-│       ├── plc/            # PlcAddressTest, PlcMemoryTest, PlcValidatorTest, PlcRunnerTest, PlcExamplesTest
+│       ├── plc/            # PlcAddressTest, PlcMemoryTest, PlcValidatorTest, PlcRunnerTest, PlcPlantTest, PlcExamplesTest
 │       ├── run/            # FileRunStoreTest, FileRunStoreAsyncTest, KpiAggregatorTest, ComparisonServiceTest, EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest, FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
@@ -514,7 +538,7 @@ The overall development plan (M0–M8, schedule, acceptance criteria) lives at [
 
 - **M0 (done)**: contracts v1 + example fixtures + service skeleton + CI
 - **M2 (done)**: scenario store, 17-rule validation engine, DES kernel, KPIs + NDJSON event log, runs / events / comparisons / snapshots API — nothing left in M2
-- **PLC scenario simulator (done)**: millisecond scan-cycle ladder logic + timed I/O/DB stimuli + change trace, 4 built-in examples (including the Vision recipe handshake and the cylinder -> vision -> sort cell) and the PlcScenario v1 contract — headless, deterministic, no hardware
+- **PLC scenario simulator (done)**: millisecond scan-cycle ladder logic + timed I/O/DB stimuli + change trace, **closed-loop plant model (cylinder / vision station / conveyor) + KPIs**, 6 built-in examples (including the Vision recipe handshake, open-loop and closed-loop cylinder -> vision -> sort cells, and closed-loop conveyor counting) and the PlcScenario v1 contract — headless, deterministic, no hardware
 - **M3–M8**: other repositories / later milestones (Core scene generation & playback, MES AI workbench, PLC bindings, real-time sync, Vision quality gates)
 
 ## License

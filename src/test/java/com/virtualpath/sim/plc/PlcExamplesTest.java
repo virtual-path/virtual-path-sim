@@ -24,7 +24,7 @@ class PlcExamplesTest {
 
         assertEquals(PlcTestExamples.IDS, examples.ids());
         List<PlcExampleSummary> summaries = examples.summaries();
-        assertEquals(4, summaries.size());
+        assertEquals(6, summaries.size());
 
         assertEquals(new PlcExampleSummary(
                 "start-stop-self-hold",
@@ -42,6 +42,14 @@ class PlcExamplesTest {
         assertEquals(7, summaries.get(3).eventCount());
         assertEquals(1000, summaries.get(3).durationMs());
         assertEquals(10, summaries.get(3).scanCycleMs());
+        assertEquals("closed-loop-cylinder-sort", summaries.get(4).id());
+        assertEquals(13, summaries.get(4).rungCount());
+        assertEquals(1, summaries.get(4).eventCount());
+        assertEquals(1000, summaries.get(4).durationMs());
+        assertEquals("closed-loop-conveyor-count", summaries.get(5).id());
+        assertEquals(3, summaries.get(5).rungCount());
+        assertEquals(2, summaries.get(5).eventCount());
+        assertEquals(700, summaries.get(5).durationMs());
         for (PlcExampleSummary summary : summaries) {
             assertFalse(summary.name().isBlank());
             assertFalse(summary.description().isBlank());
@@ -82,6 +90,10 @@ class PlcExamplesTest {
                 PlcTestExamples.node("cylinder-vision-sort"));
         assertEquals(ScenarioTestFiles.example("plc-scenario-vision-handshake.json"),
                 PlcTestExamples.node("vision-recipe-handshake"));
+        assertEquals(ScenarioTestFiles.example("plc-scenario-closed-loop-cylinder-sort.json"),
+                PlcTestExamples.node("closed-loop-cylinder-sort"));
+        assertEquals(ScenarioTestFiles.example("plc-scenario-closed-loop-conveyor-count.json"),
+                PlcTestExamples.node("closed-loop-conveyor-count"));
     }
 
     @Test
@@ -92,7 +104,9 @@ class PlcExamplesTest {
                 "start-stop-self-hold", 101,
                 "counter-batch", 121,
                 "vision-recipe-handshake", 71,
-                "cylinder-vision-sort", 101);
+                "cylinder-vision-sort", 101,
+                "closed-loop-cylinder-sort", 101,
+                "closed-loop-conveyor-count", 71);
         for (String id : PlcTestExamples.IDS) {
             PlcScenario scenario = examples.get(id);
             assertEquals(List.of(), PlcValidator.validate(scenario), id);

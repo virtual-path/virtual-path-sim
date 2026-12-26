@@ -27,6 +27,7 @@ public final class PlcRunner {
     public static final String TRACE_MEMORY = "MEMORY";
     public static final String TRACE_DB = "DB";
     public static final String TRACE_OUTPUT = "OUTPUT";
+    public static final String TRACE_PLANT = "PLANT";
 
     /**
      * Validates and runs a scenario.
@@ -153,6 +154,14 @@ public final class PlcRunner {
         }
         scheduled.sort(Comparator.comparingLong(ScheduledEvent::timeMs).thenComparingLong(ScheduledEvent::order));
 
+        PlcPlantEngine plant = null;
+        if (scenario.plant() != null) {
+            plant = new PlcPlantEngine(scenario.plant(), scenario.program().id());
+            for (PlcAddress address : plant.addresses()) {
+                registerBitOrDbReference(address, bitAddresses, inputKeys, outputKeys, memoryKeys, dbReferences);
+            }
+        }
+
         PlcMemory memory = new PlcMemory();
         for (PlcAddress reference : dbReferences) {
             if (reference.isBit()) {
@@ -173,6 +182,17 @@ public final class PlcRunner {
         boolean[] lastOn = new boolean[outputAddressList.length];
 
         List<PlcTraceEvent> trace = new ArrayList<>();
+        PlcPlantEngine.Listener plantListener = new PlcPlantEngine.Listener() {
+            @Override
+            public void bitChanged(long tMs, PlcAddress address, boolean value) {
+                addTrace(trace, tMs, externalTraceKind(address), address.canonical(), value);
+            }
+
+            @Override
+            public void plantStateChanged(long tMs, String deviceId, String state) {
+                addTrace(trace, tMs, TRACE_PLANT, deviceId, state);
+            }
+        };
         int eventPointer = 0;
         long prevT = 0;
         for (int n = 0; n < scanCount; n++) {
@@ -184,6 +204,9 @@ public final class PlcRunner {
                         onMs[i] += interval;
                     }
                 }
+            }
+            if (plant != null) {
+                plant.update(t, n == 0 ? 0L : scanCycleMs, memory, plantListener);
             }
             while (eventPointer < scheduled.size() && scheduled.get(eventPointer).timeMs() <= t) {
                 applyEvent(scheduled.get(eventPointer), t, memory, trace);
@@ -259,6 +282,9 @@ public final class PlcRunner {
                         counter.done))
                 .toList();
 
+        List<PlcPlantStats> plantStats = plant == null ? null : plant.stats();
+        PlcKpis kpis = plant == null ? null : plant.kpis();
+
         return new PlcRunResult(
                 PlcValidator.SCHEMA_VERSION,
                 scenario.name(),
@@ -272,6 +298,8 @@ public final class PlcRunner {
                 timerStates,
                 counterStates,
                 outputStats,
+                plantStats,
+                kpis,
                 List.copyOf(trace));
     }
 
