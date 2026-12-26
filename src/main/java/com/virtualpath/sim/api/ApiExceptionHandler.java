@@ -21,6 +21,8 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
+import com.virtualpath.sim.plc.PlcExampleNotFoundException;
+import com.virtualpath.sim.plc.PlcScenarioException;
 import com.virtualpath.sim.run.ComparisonRequestException;
 import com.virtualpath.sim.run.EventFilterException;
 import com.virtualpath.sim.run.RunNotCompletedException;
@@ -148,6 +150,18 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         log.error("Snapshot storage failure", ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(new ApiError("SNAPSHOT_STORAGE_ERROR", "The snapshot could not be persisted.", null));
+    }
+
+    @ExceptionHandler(PlcScenarioException.class)
+    public ResponseEntity<ApiError> handlePlcScenario(PlcScenarioException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiError("INVALID_PLC_SCENARIO", ex.getMessage(), ex.details()));
+    }
+
+    @ExceptionHandler(PlcExampleNotFoundException.class)
+    public ResponseEntity<ApiError> handlePlcExampleNotFound(PlcExampleNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ApiError("PLC_EXAMPLE_NOT_FOUND", ex.getMessage(), null));
     }
 
     @ExceptionHandler(Exception.class)

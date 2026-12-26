@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://virtual-path.github.io/virtual-path-sim/contracts/schemas/plc-scenario.v1.schema.json",
+  "title": "Virtual Path PLC Scenario v1",
+  "description": "Deterministic scan-cycle PLC scenario for POST /api/v1/plc/scenarios/run: a ladder program (contacts, comparison contacts on DB words/bytes/dwords, COIL/SET/RESET outputs, TON/TOF timers, CTU counters) plus timed I/O and data block stimuli. Cross-field limits (event time and pulse end <= durationMs, atMs / scanCycleMs scan cap, unique rung/timer/counter names, timer and counter names required per kind) are enforced by the service validator and reported as 400 INVALID_PLC_SCENARIO with details.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "name", "durationMs", "program"],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0",
+      "description": "Contract version. Always \"1.0\"."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Scenario display name."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Optional human readable description."
+    },
+    "durationMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000,
+      "description": "Simulated horizon in milliseconds. Scans run at t = 0, scanCycleMs, ... while t <= durationMs."
+    },
+    "scanCycleMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000,
+      "description": "Optional scan cycle in milliseconds (default 10). floor(durationMs / scanCycleMs) + 1 must not exceed 200000."
+    },
+    "program": {
+      "$ref": "#/$defs/program"
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 10000,
+      "description": "Optional timed stimuli, sorted stably by atMs; each is applied before the scan at the first scan time >= atMs.",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$",
+      "description": "Program, rung, timer or counter identifier."
+    },
+    "anyBitAddress": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[MIQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$",
+      "description": "Readable bit: In.b, Mn.b, Qn.b or DBn.DBXk.b."
+    },
+    "outputBitAddress": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[MQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$",
+      "description": "Writable bit for rung outputs: Qn.b, Mn.b or DBn.DBXk.b (inputs In.b are read-only)."
+    },
+    "externalBitAddress": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[MI][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$",
+      "description": "Bit writable by timed stimuli: In.b, Mn.b or DBn.DBXk.b (Qn.b outputs are driven only by the program)."
+    },
+    "numericDbAddress": {
+      "type": "string",
+      "pattern": "^%?DB[1-9][0-9]*\\.DB[BWD][0-9]+$",
+      "description": "Unsigned numeric data block operand: DBn.DBBk (byte), DBn.DBWk (16-bit word) or DBn.DBDk (32-bit double word). All values are big-endian."
+    },
+    "conditionAddress": {
+      "type": "string",
+      "pattern": "^%?(?:(?:[MIQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DB(?:X[0-9]+\\.[0-7]|[BWD][0-9]+)))$",
+      "description": "Bit contact address or numeric data block address for comparison contacts."
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address"],
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/conditionAddress"
+        },
+        "normallyClosed": {
+          "type": "boolean",
+          "description": "Inverts the contact (NC) or the comparison result when true. Default false."
+        },
+        "op": {
+          "enum": ["==", "!=", "<", "<=", ">", ">="],
+          "description": "Comparison operator. Required for numeric DB addresses, forbidden for bit addresses."
+        },
+        "value": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "Unsigned comparison value. Required for numeric DB addresses and must fit the operand type, forbidden for bit addresses."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["address"],
+            "properties": {
+              "address": {
+                "pattern": "^%?(?:(?:[MIQ][0-9]+\\.[0-7])|(?:DB[1-9][0-9]*\\.DBX[0-9]+\\.[0-7]))$"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": false,
+              "value": false
+            }
+          },
+          "else": {
+            "required": ["op", "value"]
+          }
+        }
+      ]
+    },
+    "output": {
+      "description": "Rung output. COIL writes the rung result every scan; SET/RESET latch when the rung result is true; TON/TOF are timers named by 'name'; CTU is an up-counter named by 'name'.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "address"],
+          "properties": {
+            "kind": {
+              "enum": ["COIL", "SET", "RESET"]
+            },
+            "address": {
+              "$ref": "#/$defs/outputBitAddress"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "address", "name", "presetMs"],
+          "properties": {
+            "kind": {
+              "enum": ["TON", "TOF"]
+            },
+            "address": {
+              "$ref": "#/$defs/outputBitAddress"
+            },
+            "name": {
+              "$ref": "#/$defs/identifier"
+            },
+            "presetMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000,
+              "description": "On-delay (TON) or off-delay (TOF) in milliseconds."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "address", "name", "preset"],
+          "properties": {
+            "kind": {
+              "const": "CTU"
+            },
+            "address": {
+              "$ref": "#/$defs/outputBitAddress"
+            },
+            "name": {
+              "$ref": "#/$defs/identifier"
+            },
+            "preset": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "description": "Number of rising edges after which the output turns on."
+            },
+            "resetAddress": {
+              "$ref": "#/$defs/anyBitAddress",
+              "description": "Optional reset bit: when true the count is cleared and the output turns off (reset takes priority over counting)."
+            }
+          }
+        }
+      ]
+    },
+    "rung": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "conditions", "output"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "comment": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "conditions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "description": "Series contacts (AND) evaluated left to right.",
+          "items": {
+            "$ref": "#/$defs/condition"
+          }
+        },
+        "parallel": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Optional OR branches: the rung result is (series AND) AND (parallel is empty OR any branch is true). Each branch is a non-empty AND of conditions.",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/$defs/condition"
+            }
+          }
+        },
+        "output": {
+          "$ref": "#/$defs/output"
+        }
+      }
+    },
+    "program": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "rungs"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "rungs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "description": "Ordered ladder rungs; outputs take effect immediately so later rungs read earlier coils in the same scan.",
+          "items": {
+            "$ref": "#/$defs/rung"
+          }
+        }
+      }
+    },
+    "event": {
+      "description": "Timed stimulus applied before the scan at the first scan time >= atMs.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["atMs", "kind", "address"],
+          "properties": {
+            "atMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            "kind": {
+              "enum": ["SET_BIT", "CLEAR_BIT"]
+            },
+            "address": {
+              "$ref": "#/$defs/externalBitAddress"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["atMs", "kind", "address", "durationMs"],
+          "properties": {
+            "atMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            "kind": {
+              "const": "PULSE_BIT"
+            },
+            "address": {
+              "$ref": "#/$defs/externalBitAddress"
+            },
+            "durationMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600000,
+              "description": "Pulse length; the bit is set at atMs and cleared at atMs + durationMs."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["atMs", "kind", "address", "value"],
+          "properties": {
+            "atMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600000
+            },
+            "kind": {
+              "const": "WRITE_VALUE"
+            },
+            "address": {
+              "$ref": "#/$defs/numericDbAddress"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "description": "Unsigned value; must fit the operand type (byte 0..255, word 0..65535, dword 0..4294967295)."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "schemaVersion": "1.0",
+  "name": "光电计数与批次满料（CTU）",
+  "description": "光电传感器 I0.0 每个上升沿计一件；累计 3 件后 Q0.0 满料指示灯点亮；复位按钮 I0.1 清零计数与输出。",
+  "scanCycleMs": 10,
+  "durationMs": 1200,
+  "program": {
+    "id": "counter_batch",
+    "name": "批次计数",
+    "rungs": [
+      {
+        "id": "r_count",
+        "comment": "I0.0 上升沿计数，计满 3 件 Q0.0 亮灯，I0.1 复位",
+        "conditions": [
+          { "address": "I0.0" }
+        ],
+        "output": {
+          "kind": "CTU",
+          "name": "C_Parts",
+          "preset": 3,
+          "address": "Q0.0",
+          "resetAddress": "I0.1"
+        }
+      }
+    ]
+  },
+  "events": [
+    { "atMs": 100, "kind": "PULSE_BIT", "address": "I0.0", "durationMs": 20 },
+    { "atMs": 250, "kind": "PULSE_BIT", "address": "I0.0", "durationMs": 20 },
+    { "atMs": 400, "kind": "PULSE_BIT", "address": "I0.0", "durationMs": 20 },
+    { "atMs": 700, "kind": "PULSE_BIT", "address": "I0.1", "durationMs": 20 }
+  ]
+}

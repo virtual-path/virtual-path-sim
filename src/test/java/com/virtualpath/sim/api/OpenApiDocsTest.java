@@ -71,6 +71,9 @@ class OpenApiDocsTest {
         expected.put("/api/v1/comparisons", Set.of("post"));
         expected.put("/api/v1/scenarios/{scenarioId}/snapshots", Set.of("get", "post"));
         expected.put("/api/v1/scenarios/{scenarioId}/snapshots/{snapshotId}", Set.of("get"));
+        expected.put("/api/v1/plc/scenarios/run", Set.of("post"));
+        expected.put("/api/v1/plc/examples", Set.of("get"));
+        expected.put("/api/v1/plc/examples/{exampleId}", Set.of("get"));
         expected.put("/api/v1/health", Set.of("get"));
         expected.put("/api/v1/meta", Set.of("get"));
 
@@ -121,6 +124,24 @@ class OpenApiDocsTest {
         JsonNode eventSchema = doc.at("/components/schemas/SimRunRecord");
         assertTrue(eventSchema.path("properties").has("status"));
         assertTrue(eventSchema.path("properties").has("error"));
+    }
+
+    @Test
+    void apiDocsDocumentPlcScenarioSimulatorSchemas() throws Exception {
+        JsonNode doc = apiDocs();
+        JsonNode scenario = doc.at("/components/schemas/PlcScenario");
+        assertTrue(scenario.path("properties").has("program"), "PlcScenario.program missing from schema");
+        assertTrue(scenario.path("properties").has("events"), "PlcScenario.events missing from schema");
+        assertTrue(scenario.path("properties").has("scanCycleMs"), "PlcScenario.scanCycleMs missing from schema");
+        JsonNode result = doc.at("/components/schemas/PlcRunResult");
+        for (String field : List.of("outputs", "memoryBits", "dataBlocks", "timers", "counters", "outputStats",
+                "trace")) {
+            assertTrue(result.path("properties").has(field), "PlcRunResult." + field + " missing from schema");
+        }
+        JsonNode example = doc.at("/components/schemas/PlcExampleSummary");
+        for (String field : List.of("id", "name", "durationMs", "scanCycleMs", "rungCount", "eventCount")) {
+            assertTrue(example.path("properties").has(field), "PlcExampleSummary." + field + " missing from schema");
+        }
     }
 
     @Test

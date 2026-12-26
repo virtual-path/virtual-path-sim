@@ -1,0 +1,101 @@
+{
+  "schemaVersion": "1.0",
+  "name": "视觉配方握手（DB1 / DB2 / M10 协议）",
+  "description": "与 Vision docs/PLC_PROTOCOL.md 的内存布局一致：DB1 为 16 字配方（word0 RecipeId=7、word1 Version=1、words 2..15 参数），DB2.DBW0 为告警字，M10.0 Request / M10.1 Ack / M10.2 Complete / M10.3 NG。t=20ms 视觉置位 M10.0 请求，PLC 立即应答 M10.1，配方有效时延时 30ms 完成 M10.2；t=200ms 视觉撤销请求后 Ack/Complete 清零；t=300ms DB2.DBW0=3 触发告警灯 Q0.0，t=450ms 告警字清零后蜂鸣器 Q0.1 通过 TOF 延时 120ms 关闭。",
+  "scanCycleMs": 10,
+  "durationMs": 700,
+  "program": {
+    "id": "vision_recipe_handshake",
+    "name": "配方下发握手",
+    "rungs": [
+      {
+        "id": "r_ack",
+        "comment": "M10.0 请求 → M10.1 应答",
+        "conditions": [
+          { "address": "M10.0" }
+        ],
+        "output": { "kind": "COIL", "address": "M10.1" }
+      },
+      {
+        "id": "r_ng",
+        "comment": "配方号 RecipeId 为 0 → M10.3 NG",
+        "conditions": [
+          { "address": "M10.0" },
+          { "address": "DB1.DBW0", "op": "==", "value": 0 }
+        ],
+        "output": { "kind": "SET", "address": "M10.3" }
+      },
+      {
+        "id": "r_complete",
+        "comment": "已应答且配方有效（RecipeId != 0）持续 30ms → M10.2 Complete",
+        "conditions": [
+          { "address": "M10.1" },
+          { "address": "DB1.DBW0", "op": "!=", "value": 0 }
+        ],
+        "output": { "kind": "TON", "name": "T_AckDelay", "presetMs": 30, "address": "M10.2" }
+      },
+      {
+        "id": "r_clear_ack",
+        "comment": "请求撤销 → 清 M10.1",
+        "conditions": [
+          { "address": "M10.0", "normallyClosed": true }
+        ],
+        "output": { "kind": "RESET", "address": "M10.1" }
+      },
+      {
+        "id": "r_clear_complete",
+        "comment": "请求撤销 → 清 M10.2",
+        "conditions": [
+          { "address": "M10.0", "normallyClosed": true }
+        ],
+        "output": { "kind": "RESET", "address": "M10.2" }
+      },
+      {
+        "id": "r_clear_ng",
+        "comment": "请求撤销 → 清 M10.3",
+        "conditions": [
+          { "address": "M10.0", "normallyClosed": true }
+        ],
+        "output": { "kind": "RESET", "address": "M10.3" }
+      },
+      {
+        "id": "r_alarm_lamp",
+        "comment": "DB2.DBW0 告警字非 0 → 告警灯 Q0.0",
+        "conditions": [
+          { "address": "DB2.DBW0", "op": "!=", "value": 0 }
+        ],
+        "output": { "kind": "COIL", "address": "Q0.0" }
+      },
+      {
+        "id": "r_buzzer",
+        "comment": "告警灯关闭后蜂鸣器 Q0.1 延时 120ms 关闭（TOF）",
+        "conditions": [
+          { "address": "Q0.0" }
+        ],
+        "output": { "kind": "TOF", "name": "T_Buzzer", "presetMs": 120, "address": "Q0.1" }
+      }
+    ]
+  },
+  "events": [
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW0", "value": 7 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW1", "value": 1 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW2", "value": 101 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW3", "value": 102 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW4", "value": 103 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW5", "value": 104 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW6", "value": 105 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW7", "value": 106 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW8", "value": 107 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW9", "value": 108 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW10", "value": 109 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW11", "value": 110 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW12", "value": 111 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW13", "value": 112 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW14", "value": 113 },
+    { "atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW15", "value": 114 },
+    { "atMs": 20, "kind": "SET_BIT", "address": "M10.0" },
+    { "atMs": 200, "kind": "CLEAR_BIT", "address": "M10.0" },
+    { "atMs": 300, "kind": "WRITE_VALUE", "address": "DB2.DBW0", "value": 3 },
+    { "atMs": 450, "kind": "WRITE_VALUE", "address": "DB2.DBW0", "value": 0 }
+  ]
+}

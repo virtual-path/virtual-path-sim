@@ -168,6 +168,37 @@ Detail filtering never changes KPI values, only `eventCount` and the log itself.
 
 ---
 
+## PLC scenario simulator (`com.virtualpath.sim.plc`)
+
+Alongside the plant-level discrete-event simulation (DES, seconds-scale throughput / bottlenecks), the service now ships a **lightweight millisecond scan-cycle PLC logic and scenario simulator**: one JSON document describes a ladder program, timed I/O stimuli and data block writes; `POST /api/v1/plc/scenarios/run` deterministically returns the final memory image, timer/counter states, per-output transition count and on-time, and the ordered change trace. No hardware or database is involved and runs are pure functions (the same scenario always yields the same result).
+
+- **Ladder program**: rungs execute in order with immediate output effect (a later rung can read a coil written by an earlier one in the same scan); each rung = series conditions (AND) AND (optional parallel OR branches) -> output.
+  - Contacts: NO/NC bit contacts; numeric DB comparison contacts (`== != < <= > >=`, `normallyClosed` inverts the result).
+  - Outputs: `COIL` (written every scan), `SET`/`RESET` (latched), `TON` on-delay, `TOF` off-delay (`presetMs`, accumulated from the scan after the input changes, zero preset acts immediately), `CTU` rising-edge counter (`preset`, `resetAddress` takes priority).
+- **Addressing and memory layout** (S7-style, big-endian): `DBn.DBBk` / `DBn.DBWk` (k is the word index; `DB1.DBW0..DB1.DBW15` are the Vision 16-word recipe) / `DBn.DBDk` (words 2k high, 2k+1 low) / `DBn.DBXk.b` / `Mn.b` / `In.b` / `Qn.b`. `dataBlocks` returns only the words touched (writing 16 words to DB1 returns 16 words).
+- **Stimuli**: `SET_BIT` / `CLEAR_BIT` (I/M/DBX bits), `PULSE_BIT` (`durationMs`), `WRITE_VALUE` (numeric DB operand, value bounded by byte/word/dword width); applied in order before the first scan `>= atMs`.
+- **Scan semantics**: scan times `t = 0, scanCycleMs, 2*scanCycleMs, ...` (default 10 ms, up to `floor(durationMs / scanCycleMs)*scanCycleMs`), `scanCount = floor(durationMs / scanCycleMs) + 1`; stimuli are applied before rungs; `onMs` is the total time an output was on (including any trailing partial cycle).
+- **Built-in examples** (`GET /api/v1/plc/examples`; every example can be posted back unchanged):
+
+  | id | Content |
+  | --- | --- |
+  | `start-stop-self-hold` | Start/hold/stop self-hold latch (start pulse, stop priority) |
+  | `counter-batch` | Photo-eye counting + CTU batch-full lamp at 3 parts + reset |
+  | `vision-recipe-handshake` | Vision `PLC_PROTOCOL.md` compatible layout: DB1 16-word recipe, DB2 alarm word, M10.0-M10.3 handshake (TON 30 ms complete, NG branch, TOF 120 ms buzzer hold) |
+  | `cylinder-vision-sort` | Cylinder extend -> extended sensor -> vision trigger -> PASS/NG sort -> retract -> cycle reset; swap `M20.1` for `M20.2` at t=520 ms for the NG path |
+
+```bash
+# List and run a built-in example
+curl http://localhost:8090/api/v1/plc/examples
+curl http://localhost:8090/api/v1/plc/examples/cylinder-vision-sort > plc.json
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@plc.json"
+# Response: outputs / inputs / memoryBits / dataBlocks / timers / counters / outputStats / trace
+```
+
+Contract: `contracts/schemas/plc-scenario.v1.schema.json` and `contracts/examples/plc-scenario-*.json`; validation failures return `400 INVALID_PLC_SCENARIO` with every problem in `details[]`. A run is capped at 200000 scans, 10000 events, 500 rungs and 100000 trace changes.
+
+---
+
 ## Quick start
 
 Prerequisites: JDK 17, Maven 3.9+, Python 3.12 (for contract tests only).
@@ -202,10 +233,14 @@ curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshot
 curl http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots
 curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: application/json" -d '{"runIds":["<runIdA>","<runIdB>"]}'
 
-# 6) Java build and tests (246 tests; includes the 50 stations x 500 orders x 8 h performance check)
+# 5b) PLC scenario simulator: list built-in examples and run one unchanged (millisecond scan-cycle logic simulation)
+curl http://localhost:8090/api/v1/plc/examples
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-cylinder-sort.json"
+
+# 6) Java build and tests (337 tests; includes the 50 stations x 500 orders x 8 h performance check and PLC scenario tests)
 mvn test
 
-# 7) Contract tests (JSON Schema + example fixtures, 43 tests)
+# 7) Contract tests (JSON Schema + example fixtures, 60 tests)
 py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
@@ -230,6 +265,9 @@ py -3 -m pytest contracts/tests -q
 | POST | `/scenarios/{scenarioId}/snapshots` | Take an immutable snapshot of the stored scenario. `201` + snapshot + `Location`; `404` unknown scenario/run; `400` run of another scenario |
 | GET | `/scenarios/{scenarioId}/snapshots` | List snapshots of the scenario, newest first (`createdAt` descending, then `snapshotId` descending); `404` unknown scenario |
 | GET | `/scenarios/{scenarioId}/snapshots/{snapshotId}` | One snapshot (`200`); `404` `SNAPSHOT_NOT_FOUND` |
+| POST | `/plc/scenarios/run` | Validate and run a PLC scenario (scan-cycle interpreter); `200` + `PlcRunResult` (final I/O, memory and data blocks, timers/counters, output statistics, change trace). Invalid scenarios return `400` `INVALID_PLC_SCENARIO` with every problem in `details`; exceeding 100000 trace changes also returns `400` |
+| GET | `/plc/examples` | List built-in PLC scenario example summaries (id, name, description, duration, scan cycle, rung count, event count) |
+| GET | `/plc/examples/{exampleId}` | Fetch one built-in PLC scenario example document (ready to POST to `/plc/scenarios/run`); unknown ids return `404` `PLC_EXAMPLE_NOT_FOUND` |
 | GET | `/health` | Service status, version, contract version |
 | GET | `/meta` | Service metadata and contract versions |
 | GET | `/actuator/health` | Actuator health (including liveness / readiness probes) |
@@ -326,7 +364,7 @@ All query parameters are optional and combined with **AND**; without any of them
 #### OpenAPI documentation
 
 - Generated by `springdoc-openapi-starter-webmvc-ui` **2.6.0** (compatible with Spring Boot 3.3.13) and configured in `application.yml` (`springdoc.api-docs.path=/v3/api-docs`, `springdoc.swagger-ui.path=/swagger-ui.html`, `springdoc.packages-to-scan=com.virtualpath.sim.api`).
-- `GET /v3/api-docs` returns the OpenAPI 3 JSON document: `info.title` = `virtual-path-sim`, `info.version` = `0.1.0`, and `paths` lists every `/api/v1` endpoint (`/scenarios`, `/scenarios/{scenarioId}`, `/scenarios/{scenarioId}/validate`, `/validate`, `/sim-runs`, `/sim-runs/{runId}`, `/sim-runs/{runId}/events`, `/comparisons`, `/scenarios/{scenarioId}/snapshots`, `/scenarios/{scenarioId}/snapshots/{snapshotId}`, `/health`, `/meta`), including the event filter query parameters and the `async` flag (query parameter and `SimRunRequest.async`).
+- `GET /v3/api-docs` returns the OpenAPI 3 JSON document: `info.title` = `virtual-path-sim`, `info.version` = `0.1.0`, and `paths` lists every `/api/v1` endpoint (`/scenarios`, `/scenarios/{scenarioId}`, `/scenarios/{scenarioId}/validate`, `/validate`, `/sim-runs`, `/sim-runs/{runId}`, `/sim-runs/{runId}/events`, `/comparisons`, `/scenarios/{scenarioId}/snapshots`, `/scenarios/{scenarioId}/snapshots/{snapshotId}`, `/plc/scenarios/run`, `/plc/examples`, `/plc/examples/{exampleId}`, `/health`, `/meta`), including the event filter query parameters and the `async` flag (query parameter and `SimRunRequest.async`).
 - `GET /swagger-ui.html` redirects to `/swagger-ui/index.html` (Swagger UI, configuration at `/v3/api-docs/swagger-config`).
 - `/actuator/health` and `/api/v1/health` remain available unchanged; actuator endpoints are not part of the generated API document.
 
@@ -441,28 +479,30 @@ Strict JSON binding: unknown properties are rejected (`spring.jackson.deserializ
 ```text
 virtual-path-sim/
 ├── contracts/
-│   ├── schemas/            # 4 JSON Schemas (Draft 2020-12)
-│   ├── examples/           # 3 sample scenarios + event log + validation results + feasibility report
-│   └── tests/              # pytest contract tests (43)
+│   ├── schemas/            # 5 JSON Schemas (Draft 2020-12, including plc-scenario.v1)
+│   ├── examples/           # 3 sample scenarios + 2 PLC scenarios + event log + validation results + feasibility report
+│   └── tests/              # pytest contract tests (60)
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
-│   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot controllers; OpenApiConfig; ApiError; ApiExceptionHandler
+│   │   ├── api/            # System, Scenario, SimRun, Comparison, Snapshot, PlcScenario controllers; OpenApiConfig; ApiError; ApiExceptionHandler
 │   │   ├── common/         # UtcClock (yyyy-MM-dd'T'HH:mm:ss.SSS'Z')
 │   │   ├── des/            # DesKernel, DeterministicRng, DistributionSampler, SimEvent, SimEventJson, SimKpi, StationKpi, BottleneckRank, SimulationResult
+│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent, PlcAddress, PlcMemory, PlcValidator, PlcRunner, PlcExamples, PlcScenarioService, PlcRunResult/trace records and exceptions
 │   │   ├── run/            # SimRunService, RunSimulator/DesRunSimulator, AsyncRunService, AsyncRunExecutor, EventLogFilter, EventLogStreamer, ComparisonService, FileRunStore, KpiAggregator, run/comparison records, exceptions
 │   │   ├── scenario/       # Scenario v1 records + distributions, ScenarioStore, FileScenarioStore, exceptions
 │   │   ├── snapshot/       # SnapshotService, FileSnapshotStore, SnapshotRecord, exceptions
 │   │   └── validation/     # ScenarioValidator (17 rules), Obb (SAT geometry), ValidationResult, Violation, Severity, summary
-│   ├── main/resources/application.yml
+│   ├── main/resources/     # application.yml, plc/examples/*.json (4 built-in PLC scenarios)
 │   └── test/java/com/virtualpath/sim/
-│       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest, SimRunEventsStreamTest, AsyncRunControllerTest, OpenApiDocsTest
+│       ├── api/            # SystemControllerTest, ScenarioControllerTest, SimRunControllerTest, SnapshotControllerTest, SimRunEventsStreamTest, AsyncRunControllerTest, PlcScenarioControllerTest, OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest, DesKernelTest, EventLogContractTest, DesPerformanceTest
+│       ├── plc/            # PlcAddressTest, PlcMemoryTest, PlcValidatorTest, PlcRunnerTest, PlcExamplesTest
 │       ├── run/            # FileRunStoreTest, FileRunStoreAsyncTest, KpiAggregatorTest, ComparisonServiceTest, EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest, FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
 │       ├── validation/     # ScenarioValidatorTest (all 17 rules), ObbTest
-│       └── support/        # ScenarioTestFiles (example loader / JSON mutators), TestScenarios (programmatic builder)
+│       └── support/        # ScenarioTestFiles (example loader / JSON mutators), TestScenarios (programmatic builder), PlcTestExamples
 ├── .github/workflows/ci.yml
 ├── pom.xml
 └── README.md / README.zh-CN.md
@@ -474,6 +514,7 @@ The overall development plan (M0–M8, schedule, acceptance criteria) lives at [
 
 - **M0 (done)**: contracts v1 + example fixtures + service skeleton + CI
 - **M2 (done)**: scenario store, 17-rule validation engine, DES kernel, KPIs + NDJSON event log, runs / events / comparisons / snapshots API — nothing left in M2
+- **PLC scenario simulator (done)**: millisecond scan-cycle ladder logic + timed I/O/DB stimuli + change trace, 4 built-in examples (including the Vision recipe handshake and the cylinder -> vision -> sort cell) and the PlcScenario v1 contract — headless, deterministic, no hardware
 - **M3–M8**: other repositories / later milestones (Core scene generation & playback, MES AI workbench, PLC bindings, real-time sync, Vision quality gates)
 
 ## License

@@ -168,6 +168,37 @@
 
 ---
 
+## PLC 场景模拟器（`com.virtualpath.sim.plc`）
+
+在已有产线离散事件仿真（DES，秒级吞吐/瓶颈）之外，新增**毫秒级扫描周期的轻量 PLC 逻辑与场景仿真器**：用一个 JSON 场景描述梯形图程序、定时 I/O 激励与数据块读写，`POST /api/v1/plc/scenarios/run` 确定性地返回最终内存映像、定时器/计数器状态、每个输出的翻转次数与导通时长、以及变化轨迹（trace）。无需硬件或数据库，纯函数式执行（同一场景永远得到相同结果）。
+
+- **梯形图**：rung 按顺序执行、输出立即生效（同一次扫描内后面的 rung 能读到前面的线圈）；每条 rung = 串联条件（AND）AND（可选并联分支 OR）→ 输出。
+  - 触点：位地址常开/常闭；数值 DB 地址比较（`== != < <= > >=`，`normallyClosed` 对结果取反）。
+  - 输出：`COIL`（每扫描写入）、`SET`/`RESET`（保持）、`TON` 接通延时、`TOF` 断开延时（`presetMs`，从输入变化的下一扫描开始累计，零延时立即动作）、`CTU` 上升沿计数（`preset`，`resetAddress` 复位优先）。
+- **地址与内存布局**（S7 风格、大端）：`DBn.DBBk` / `DBn.DBWk`（k 为字序号，`DB1.DBW0..DB1.DBW15` 即 Vision 的 16 字配方）/ `DBn.DBDk`（字 2k 高、2k+1 低）/ `DBn.DBXk.b` / `Mn.b` / `In.b` / `Qn.b`。`dataBlocks` 只返回被访问到的字（DB1 写入 16 字即返回 16 个 word）。
+- **激励**：`SET_BIT` / `CLEAR_BIT`（I/M/DBX 位）、`PULSE_BIT`（`durationMs`）、`WRITE_VALUE`（数值 DB 地址，`value` 按字节/字/双字限幅）；在首个 `>= atMs` 的扫描前按顺序生效。
+- **扫描语义**：扫描时刻 `t = 0, scanCycleMs, 2·scanCycleMs, …`（默认 10 ms，直到 `floor(durationMs / scanCycleMs)·scanCycleMs`），`scanCount = floor(durationMs / scanCycleMs) + 1`；事件先于 rung 应用；`onMs` 统计输出为 ON 的总时长（含末尾不足一个周期的余量）。
+- **内置示例**（`GET /api/v1/plc/examples`，每个示例可直接原样 POST 运行）：
+
+  | id | 内容 |
+  | --- | --- |
+  | `start-stop-self-hold` | 启保停自锁回路（启动脉冲 + 停止优先） |
+  | `counter-batch` | 光电计数 + CTU 满 3 件亮灯 + 复位 |
+  | `vision-recipe-handshake` | Vision `PLC_PROTOCOL.md` 兼容布局：DB1 16 字配方、DB2 告警字、M10.0–M10.3 握手（TON 延时 30ms 完成、NG 分支、TOF 蜂鸣器延时 120ms） |
+  | `cylinder-vision-sort` | 气缸伸出 → 到位 → 视觉触发 → PASS/NG 分拣 → 缩回 → 整轮复位；把 t=520ms 的 `M20.1` 改为 `M20.2` 即 NG 路径 |
+
+```bash
+# 列出并运行内置示例
+curl http://localhost:8090/api/v1/plc/examples
+curl http://localhost:8090/api/v1/plc/examples/cylinder-vision-sort > plc.json
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@plc.json"
+# 返回：outputs / inputs / memoryBits / dataBlocks / timers / counters / outputStats / trace
+```
+
+契约见 `contracts/schemas/plc-scenario.v1.schema.json` 与 `contracts/examples/plc-scenario-*.json`；校验失败返回 `400 INVALID_PLC_SCENARIO`，`details[]` 逐条给出 JSON 路径。单次运行最多 200000 次扫描、10000 个事件、500 条 rung、100000 条轨迹变化。
+
+---
+
 ## 快速开始
 
 前置：JDK 17、Maven 3.9+、Python 3.12（仅契约测试需要）。
@@ -202,10 +233,14 @@ curl -X POST http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshot
 curl http://localhost:8090/api/v1/scenarios/scn_inspection_line/snapshots
 curl -X POST http://localhost:8090/api/v1/comparisons -H "Content-Type: application/json" -d '{"runIds":["<runIdA>","<runIdB>"]}'
 
-# 6) Java 构建与测试（246 个测试，含 50 工位 × 500 工单 × 8h 性能测试）
+# 5b) PLC 场景模拟：列出内置示例并原样运行（毫秒级扫描周期逻辑仿真）
+curl http://localhost:8090/api/v1/plc/examples
+curl -X POST http://localhost:8090/api/v1/plc/scenarios/run -H "Content-Type: application/json" --data-binary "@contracts/examples/plc-scenario-cylinder-sort.json"
+
+# 6) Java 构建与测试（337 个测试，含 50 工位 × 500 工单 × 8h 性能测试与 PLC 场景仿真测试）
 mvn test
 
-# 7) 契约测试（JSON Schema + 示例 fixture，43 个测试）
+# 7) 契约测试（JSON Schema + 示例 fixture，60 个测试）
 py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
@@ -230,6 +265,9 @@ py -3 -m pytest contracts/tests -q
 | POST | `/scenarios/{scenarioId}/snapshots` | 对已存方案生成不可变快照。`201` + 快照 + `Location`；`404` 方案/运行不存在；`400` 运行属于其他方案 |
 | GET | `/scenarios/{scenarioId}/snapshots` | 按最新优先（`createdAt` 降序，其次 `snapshotId` 降序）列出该方案快照；`404` 方案不存在 |
 | GET | `/scenarios/{scenarioId}/snapshots/{snapshotId}` | 单个快照（`200`）；`404` `SNAPSHOT_NOT_FOUND` |
+| POST | `/plc/scenarios/run` | 校验并运行 PLC 场景（扫描周期解释器），`200` + `PlcRunResult`（最终 IO/内存/DB、定时器/计数器、输出统计、变化轨迹）；非法场景 `400` `INVALID_PLC_SCENARIO`（`details` 列出全部问题）；产生超过 100000 条轨迹变化同样 `400` |
+| GET | `/plc/examples` | 列出内置 PLC 场景示例摘要（id、名称、说明、时长、扫描周期、rung 数、事件数） |
+| GET | `/plc/examples/{exampleId}` | 获取单个内置 PLC 场景示例完整文档（可直接 POST 到 `/plc/scenarios/run`）；不存在 `404` `PLC_EXAMPLE_NOT_FOUND` |
 | GET | `/health` | 服务状态、版本、契约版本 |
 | GET | `/meta` | 服务元信息与各契约版本号 |
 | GET | `/actuator/health` | Actuator 健康检查（含 liveness / readiness 探针） |
@@ -326,7 +364,7 @@ py -3 -m pytest contracts/tests -q
 #### OpenAPI 文档
 
 - 由 `springdoc-openapi-starter-webmvc-ui` **2.6.0**（兼容 Spring Boot 3.3.13）生成，并在 `application.yml` 中配置（`springdoc.api-docs.path=/v3/api-docs`、`springdoc.swagger-ui.path=/swagger-ui.html`、`springdoc.packages-to-scan=com.virtualpath.sim.api`）。
-- `GET /v3/api-docs` 返回 OpenAPI 3 JSON 文档：`info.title` = `virtual-path-sim`，`info.version` = `0.1.0`，`paths` 列出全部 `/api/v1` 端点（`/scenarios`、`/scenarios/{scenarioId}`、`/scenarios/{scenarioId}/validate`、`/validate`、`/sim-runs`、`/sim-runs/{runId}`、`/sim-runs/{runId}/events`、`/comparisons`、`/scenarios/{scenarioId}/snapshots`、`/scenarios/{scenarioId}/snapshots/{snapshotId}`、`/health`、`/meta`），并包含事件过滤查询参数与 `async` 标志（查询参数及 `SimRunRequest.async`）。
+- `GET /v3/api-docs` 返回 OpenAPI 3 JSON 文档：`info.title` = `virtual-path-sim`，`info.version` = `0.1.0`，`paths` 列出全部 `/api/v1` 端点（`/scenarios`、`/scenarios/{scenarioId}`、`/scenarios/{scenarioId}/validate`、`/validate`、`/sim-runs`、`/sim-runs/{runId}`、`/sim-runs/{runId}/events`、`/comparisons`、`/scenarios/{scenarioId}/snapshots`、`/scenarios/{scenarioId}/snapshots/{snapshotId}`、`/plc/scenarios/run`、`/plc/examples`、`/plc/examples/{exampleId}`、`/health`、`/meta`），并包含事件过滤查询参数与 `async` 标志（查询参数及 `SimRunRequest.async`）。
 - `GET /swagger-ui.html` 重定向到 `/swagger-ui/index.html`（Swagger UI，配置位于 `/v3/api-docs/swagger-config`）。
 - `/actuator/health` 与 `/api/v1/health` 保持可用；actuator 端点不进入生成的 API 文档。
 
@@ -441,28 +479,30 @@ py -3 -m pytest contracts/tests -q
 ```text
 virtual-path-sim/
 ├── contracts/
-│   ├── schemas/            # 4 份 JSON Schema（Draft 2020-12）
-│   ├── examples/           # 3 套示例方案 + 事件日志 + 校验结果 + 可行性报告
-│   └── tests/              # pytest 契约测试（43 个）
+│   ├── schemas/            # 5 份 JSON Schema（Draft 2020-12，含 plc-scenario.v1）
+│   ├── examples/           # 3 套示例方案 + 2 个 PLC 场景 + 事件日志 + 校验结果 + 可行性报告
+│   └── tests/              # pytest 契约测试（60 个）
 ├── src/
 │   ├── main/java/com/virtualpath/sim/
 │   │   ├── SimApplication.java
-│   │   ├── api/            # System、Scenario、SimRun、Comparison、Snapshot 控制器；OpenApiConfig；ApiError；ApiExceptionHandler
+│   │   ├── api/            # System、Scenario、SimRun、Comparison、Snapshot、PlcScenario 控制器；OpenApiConfig；ApiError；ApiExceptionHandler
 │   │   ├── common/         # UtcClock（yyyy-MM-dd'T'HH:mm:ss.SSS'Z'）
 │   │   ├── des/            # DesKernel、DeterministicRng、DistributionSampler、SimEvent、SimEventJson、SimKpi、StationKpi、BottleneckRank、SimulationResult
+│   │   ├── plc/            # PlcScenario/PlcProgram/PlcRung/PlcCondition/PlcOutput/PlcEvent、PlcAddress、PlcMemory、PlcValidator、PlcRunner、PlcExamples、PlcScenarioService、PlcRunResult/trace 记录与异常
 │   │   ├── run/            # SimRunService、RunSimulator/DesRunSimulator、AsyncRunService、AsyncRunExecutor、EventLogFilter、EventLogStreamer、ComparisonService、FileRunStore、KpiAggregator、运行/对比记录与异常
 │   │   ├── scenario/       # Scenario v1 记录与分布类型、ScenarioStore、FileScenarioStore、异常
 │   │   ├── snapshot/       # SnapshotService、FileSnapshotStore、SnapshotRecord、异常
 │   │   └── validation/     # ScenarioValidator（17 条规则）、Obb（SAT 几何）、ValidationResult、Violation、Severity、summary
-│   ├── main/resources/application.yml
+│   ├── main/resources/     # application.yml、plc/examples/*.json（4 个内置 PLC 场景）
 │   └── test/java/com/virtualpath/sim/
-│       ├── api/            # SystemControllerTest、ScenarioControllerTest、SimRunControllerTest、SnapshotControllerTest、SimRunEventsStreamTest、AsyncRunControllerTest、OpenApiDocsTest
+│       ├── api/            # SystemControllerTest、ScenarioControllerTest、SimRunControllerTest、SnapshotControllerTest、SimRunEventsStreamTest、AsyncRunControllerTest、PlcScenarioControllerTest、OpenApiDocsTest
 │       ├── des/            # DeterministicRngTest、DesKernelTest、EventLogContractTest、DesPerformanceTest
+│       ├── plc/            # PlcAddressTest、PlcMemoryTest、PlcValidatorTest、PlcRunnerTest、PlcExamplesTest
 │       ├── run/            # FileRunStoreTest、FileRunStoreAsyncTest、KpiAggregatorTest、ComparisonServiceTest、EventLogFilterTest
 │       ├── scenario/       # ScenarioJsonTest、FileScenarioStoreTest
 │       ├── snapshot/       # FileSnapshotStoreTest
 │       ├── validation/     # ScenarioValidatorTest（覆盖全部 17 条规则）、ObbTest
-│       └── support/        # ScenarioTestFiles（示例加载 / JSON 变更辅助）、TestScenarios（编程式方案构建器）
+│       └── support/        # ScenarioTestFiles（示例加载 / JSON 变更辅助）、TestScenarios（编程式方案构建器）、PlcTestExamples
 ├── .github/workflows/ci.yml
 ├── pom.xml
 └── README.md / README.zh-CN.md
@@ -474,6 +514,7 @@ virtual-path-sim/
 
 - **M0（已完成）**：契约 v1 + 示例 fixture + 服务骨架 + CI
 - **M2（已完成）**：方案存储、17 条规则校验引擎、DES 内核、KPI + NDJSON 事件日志、运行/事件/对比/快照 API——M2 无剩余项
+- **PLC 场景模拟器（已完成）**：毫秒级扫描周期梯形图逻辑 + 定时 I/O/DB 激励 + 变化轨迹、4 个内置示例（含 Vision 配方握手与气缸视觉分拣）与 PlcScenario v1 契约——无头、确定性、无需硬件
 - **M3–M8**：其他仓库与后续里程碑（Core 场景生成与回放、MES AI 工作台、PLC 绑定、实时同步、Vision 质量门）
 
 ## 许可证

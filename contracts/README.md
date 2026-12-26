@@ -10,6 +10,7 @@ This directory is the **single source of truth** for the JSON Schemas, example f
 | `schemas/sim-event.v1.schema.json` | SimEvent v1: one line of an NDJSON simulation event log |
 | `schemas/validation-result.v1.schema.json` | ValidationResult v1: deterministic rule validation result |
 | `schemas/feasibility-report.v1.schema.json` | FeasibilityReport v1: Vision quality feasibility report |
+| `schemas/plc-scenario.v1.schema.json` | PlcScenario v1: PLC scan-cycle scenario (ladder logic + timed I/O/DB stimuli, Draft 2020-12) |
 | `examples/scenario-inspection-line.json` | Sample scenario: inspection line (single product, single shift, triangular/normal distributions) |
 | `examples/scenario-palletizing.json` | Sample scenario: palletizing cell (AGV connection) |
 | `examples/scenario-machining.json` | Sample scenario: machining line (multi-product, multi-shift, setup, MTBF/MTTR, scrap) |
@@ -17,6 +18,8 @@ This directory is the **single source of truth** for the JSON Schemas, example f
 | `examples/validation-result.json` | Invalid scenario result sample (2 errors + 1 warning) |
 | `examples/validation-result-valid.json` | Valid scenario result sample |
 | `examples/feasibility-report.json` | Feasibility report sample |
+| `examples/plc-scenario-cylinder-sort.json` | Sample PLC scenario: cylinder extend -> vision inspection -> sort |
+| `examples/plc-scenario-vision-handshake.json` | Sample PLC scenario: Vision recipe handshake (DB1/DB2/M10 layout) |
 | `tests/test_contracts.py` | Schema validation and positive/negative contract tests |
 
 ## Conventions
@@ -84,6 +87,15 @@ This directory is the **single source of truth** for the JSON Schemas, example f
 - Required: `schemaVersion`, `feasible`, `sampleCount`, `defectTypeBreakdown[]` (`defectType`/`total`/`detected`), `algorithmProfile`, `generatedAt` (UTC ISO-8601).
 - Optional: `scenarioId`, `productId`, `detectionRate`, `falsePositiveRate` (0–1 or `null`), `minDefectSizeMm`, `cameraSpec`, `evidenceRefs[]`, `notes`.
 
+## PLC Scenario v1
+
+- Required: `schemaVersion` (`"1.0"`), `name`, `durationMs` (1..3600000 ms), `program` (`id` + non-empty `rungs[]`); optional `description`, `scanCycleMs` (1..60000, default 10), `events[]` (<= 10000).
+- Addresses: `DBn.DBBk` byte, `DBn.DBWk` 16-bit word (k is the word index; `DB1.DBW0..DB1.DBW15` are the Vision 16-word recipe), `DBn.DBDk` 32-bit double word (words 2k high, 2k+1 low), `DBn.DBXk.b` bit, `Mn.b` / `In.b` / `Qn.b` bits; multi-byte values are big-endian (S7 byte order).
+- Conditions: bit addresses are NO/NC contacts (`normallyClosed`); numeric DB addresses require `op` (`==`, `!=`, `<`, `<=`, `>`, `>=`) and `value` (bounded by the operand width), with `normallyClosed` inverting the comparison result.
+- Outputs: `COIL`/`SET`/`RESET` write a bit (`Qn.b`/`Mn.b`/`DBn.DBXk.b`; `In.b` is read-only); `TON`/`TOF` require `name` + `presetMs`; `CTU` requires `name` + `preset` (1..1000000) + optional `resetAddress`.
+- Stimuli: `SET_BIT`/`CLEAR_BIT` (I/M/DBX bits), `PULSE_BIT` (+`durationMs`, pulse must finish within `durationMs`), `WRITE_VALUE` (numeric DB operand + `value`); each applies before the first scan `>= atMs`.
+- Cross-field limits (event time and pulse end <= `durationMs`, at most 200000 scans, unique rung/timer/counter names, operand width bounds, and more) are enforced by the service validator and reported as `400 INVALID_PLC_SCENARIO` with `details[]`.
+
 ## Versioning rules
 
 - Adding **optional** fields or relaxing constraints keeps the same major version `schemaVersion: "1.0"`.
@@ -98,4 +110,4 @@ py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
 
-Coverage: schema validity (Draft 2020-12) and `$id` stability; all examples validate; referential integrity inside sample scenarios (routes/connections/orders point to existing stations and products); non-decreasing event timestamps; negative cases for Scenario / SimEvent / ValidationResult / FeasibilityReport (missing fields, unknown fields, out-of-range values, invalid enums, `valid=true` carrying an error, and more).
+Coverage: schema validity (Draft 2020-12) and `$id` stability; all examples validate; referential integrity inside sample scenarios (routes/connections/orders point to existing stations and products); non-decreasing event timestamps; negative cases for Scenario / SimEvent / ValidationResult / FeasibilityReport / PLC Scenario (missing fields, unknown fields, out-of-range values, invalid enums, `valid=true` carrying an error, PLC outputs writing input bits, pulses without duration, and more).
