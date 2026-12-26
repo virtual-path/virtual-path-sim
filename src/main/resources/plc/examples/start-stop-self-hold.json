@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "1.0",
+  "name": "启动-保持-停止（自锁回路）",
+  "description": "常开启动按钮 I0.0 与电机输出 Q0.0 并联自锁，常闭停止按钮 I0.1 串联；运行指示灯 Q0.1 跟随 Q0.0。100ms 按下启动，500ms 按下停止。",
+  "scanCycleMs": 10,
+  "durationMs": 1000,
+  "program": {
+    "id": "start_stop_self_hold",
+    "name": "启保停回路",
+    "rungs": [
+      {
+        "id": "r_motor",
+        "comment": "(停止 I0.1 常闭) 且 (启动 I0.0 或 Q0.0 自锁) → 电机 Q0.0",
+        "conditions": [
+          { "address": "I0.1", "normallyClosed": true }
+        ],
+        "parallel": [
+          [ { "address": "I0.0" } ],
+          [ { "address": "Q0.0" } ]
+        ],
+        "output": { "kind": "COIL", "address": "Q0.0" }
+      },
+      {
+        "id": "r_lamp",
+        "comment": "运行指示灯跟随电机输出",
+        "conditions": [
+          { "address": "Q0.0" }
+        ],
+        "output": { "kind": "COIL", "address": "Q0.1" }
+      }
+    ]
+  },
+  "events": [
+    { "atMs": 100, "kind": "PULSE_BIT", "address": "I0.0", "durationMs": 80 },
+    { "atMs": 500, "kind": "PULSE_BIT", "address": "I0.1", "durationMs": 80 }
+  ]
+}

@@ -17,6 +17,11 @@ SCHEMA_FILES = [
     "sim-event.v1.schema.json",
     "validation-result.v1.schema.json",
     "feasibility-report.v1.schema.json",
+    "plc-scenario.v1.schema.json",
+]
+PLC_SCENARIO_EXAMPLES = [
+    "plc-scenario-cylinder-sort.json",
+    "plc-scenario-vision-handshake.json",
 ]
 SCENARIO_EXAMPLES = [
     "scenario-inspection-line.json",
@@ -317,3 +322,87 @@ def test_feasibility_report_rejects_invalid_mutations(validators, mutate):
     mutate(report)
     errors = list(validators["feasibility-report.v1.schema.json"].iter_errors(report))
     assert errors, "expected a schema violation"
+
+
+@pytest.mark.parametrize("name", PLC_SCENARIO_EXAMPLES)
+def test_plc_scenario_examples_are_valid(validators, name):
+    validators["plc-scenario.v1.schema.json"].validate(load_json(EXAMPLE_DIR / name))
+
+
+PLC_SCENARIO_INVALID_CASES = [
+    pytest.param(lambda s: s.__setitem__("extra", True), id="unknown-top-level-field"),
+    pytest.param(lambda s: s.pop("program"), id="missing-program"),
+    pytest.param(lambda s: s["program"].__setitem__("rungs", []), id="empty-rungs"),
+    pytest.param(
+        lambda s: s["program"]["rungs"][0]["output"].__setitem__("kind", "LATCH"),
+        id="unknown-output-kind",
+    ),
+    pytest.param(lambda s: s["program"]["rungs"][0].__setitem__("conditions", []), id="empty-conditions"),
+    pytest.param(
+        lambda s: s["program"]["rungs"][0]["conditions"][0].__setitem__("address", "Q0.8"),
+        id="bad-bit-number",
+    ),
+    pytest.param(
+        lambda s: _set(s, ["events", 0], {"atMs": 0, "kind": "SET_BIT", "address": "Q0.0"}),
+        id="stimulus-writes-output",
+    ),
+    pytest.param(
+        lambda s: _set(s, ["events", 0], {"atMs": 0, "kind": "PULSE_BIT", "address": "I0.0"}),
+        id="pulse-missing-duration",
+    ),
+    pytest.param(
+        lambda s: _set(
+            s, ["events", 0], {"atMs": 0, "kind": "WRITE_VALUE", "address": "DB1.DBW0", "value": 4294967296}
+        ),
+        id="value-too-large",
+    ),
+    pytest.param(
+        lambda s: _set(s, ["events", 0], {"atMs": 0, "kind": "WRITE_VALUE", "address": "I0.0", "value": 1}),
+        id="write-non-db-address",
+    ),
+    pytest.param(lambda s: _set(s, ["durationMs"], 0), id="zero-duration"),
+    pytest.param(lambda s: _set(s, ["scanCycleMs"], 60001), id="scan-cycle-too-large"),
+    pytest.param(lambda s: _set(s, ["schemaVersion"], "2.0"), id="wrong-schema-version"),
+]
+
+
+@pytest.mark.parametrize("mutate", PLC_SCENARIO_INVALID_CASES)
+def test_plc_scenario_rejects_invalid_mutations(validators, mutate):
+    scenario = copy.deepcopy(load_json(EXAMPLE_DIR / "plc-scenario-cylinder-sort.json"))
+    mutate(scenario)
+    errors = list(validators["plc-scenario.v1.schema.json"].iter_errors(scenario))
+    assert errors, "expected a schema violation"
+
+
+def test_plc_scenario_condition_requires_op_and_value_for_numeric_addresses():
+    validator = build_validators()["plc-scenario.v1.schema.json"]
+    scenario = load_json(EXAMPLE_DIR / "plc-scenario-vision-handshake.json")
+    conditions = scenario["program"]["rungs"][0]["conditions"]
+
+    conditions[0] = {"address": "DB1.DBW0"}
+    assert list(validator.iter_errors(scenario)), "numeric contact without op/value must fail"
+
+    conditions[0] = {"address": "DB1.DBW0", "op": "!=", "value": 0}
+    assert not list(validator.iter_errors(scenario))
+
+    conditions[0] = {"address": "I0.0", "op": "==", "value": 1}
+    assert list(validator.iter_errors(scenario)), "bit contact with op/value must fail"
+
+
+def test_plc_scenario_outputs_are_kind_specific():
+    validator = build_validators()["plc-scenario.v1.schema.json"]
+    scenario = load_json(EXAMPLE_DIR / "plc-scenario-vision-handshake.json")
+    rung = scenario["program"]["rungs"][0]
+    original = copy.deepcopy(rung["output"])
+
+    rung["output"] = {"kind": "TON", "address": "Q0.0"}  # missing name and presetMs
+    assert list(validator.iter_errors(scenario))
+
+    rung["output"] = {"kind": "COIL", "address": "I0.0"}  # input is read-only
+    assert list(validator.iter_errors(scenario))
+
+    rung["output"] = {"kind": "CTU", "name": "C1", "preset": 0, "address": "Q0.0"}  # preset < 1
+    assert list(validator.iter_errors(scenario))
+
+    rung["output"] = original
+    assert not list(validator.iter_errors(scenario))
