@@ -22,6 +22,8 @@ SCHEMA_FILES = [
 PLC_SCENARIO_EXAMPLES = [
     "plc-scenario-cylinder-sort.json",
     "plc-scenario-vision-handshake.json",
+    "plc-scenario-closed-loop-cylinder-sort.json",
+    "plc-scenario-closed-loop-conveyor-count.json",
 ]
 SCENARIO_EXAMPLES = [
     "scenario-inspection-line.json",
@@ -406,3 +408,50 @@ def test_plc_scenario_outputs_are_kind_specific():
 
     rung["output"] = original
     assert not list(validator.iter_errors(scenario))
+
+
+def test_plc_scenario_conveyor_device_schema():
+    validator = build_validators()["plc-scenario.v1.schema.json"]
+    scenario = load_json(EXAMPLE_DIR / "plc-scenario-closed-loop-conveyor-count.json")
+    device = scenario["plant"]["devices"][0]
+    assert device["kind"] == "CONVEYOR"
+    assert not list(validator.iter_errors(scenario))
+
+    scenario["plant"]["devices"][0] = {**device, "presentMs": 500}
+    # Schema cannot compare fields; the service validator rejects presentMs > spacingMs.
+    assert not list(validator.iter_errors(scenario))
+
+    scenario["plant"]["devices"][0] = {**device, "inspectionMs": 10}
+    assert list(validator.iter_errors(scenario)), "CONVEYOR must not accept VISION_STATION fields"
+
+    scenario["plant"]["devices"][0] = {**device, "spacingMs": 0}
+    assert list(validator.iter_errors(scenario)), "spacingMs must be >= 1"
+
+
+PLC_PLANT_INVALID_CASES = [
+    pytest.param(lambda s: s["plant"].pop("devices"), id="plant-missing-devices"),
+    pytest.param(lambda s: _set(s, ["plant", "devices"], []), id="plant-empty-devices"),
+    pytest.param(lambda s: _set(s, ["plant", "devices", 0, "kind"], "ROBOT"), id="unknown-device-kind"),
+    pytest.param(
+        lambda s: _set(s, ["plant", "devices", 0, "triggerOutput"], "Q0.9"), id="cylinder-with-vision-field"
+    ),
+    pytest.param(
+        lambda s: _set(s, ["plant", "devices", 1, "passProbability"], 1.5), id="pass-probability-too-high"
+    ),
+    pytest.param(
+        lambda s: _set(s, ["plant", "devices", 0, "extendOutput"], "I0.0"), id="plant-reads-input-bit"
+    ),
+    pytest.param(
+        lambda s: _set(s, ["plant", "devices", 1, "passBit"], "Q0.0"), id="plant-writes-output-bit"
+    ),
+    pytest.param(lambda s: _set(s, ["plant", "seed"], -1), id="negative-plant-seed"),
+    pytest.param(lambda s: _set(s, ["plant", "devices", 0], {"id": "cyl1", "kind": "CYLINDER"}), id="cylinder-missing-fields"),
+]
+
+
+@pytest.mark.parametrize("mutate", PLC_PLANT_INVALID_CASES)
+def test_plc_closed_loop_scenario_rejects_invalid_plants(validators, mutate):
+    scenario = copy.deepcopy(load_json(EXAMPLE_DIR / "plc-scenario-closed-loop-cylinder-sort.json"))
+    mutate(scenario)
+    errors = list(validators["plc-scenario.v1.schema.json"].iter_errors(scenario))
+    assert errors, "expected a schema violation"

@@ -39,7 +39,7 @@ class PlcScenarioControllerTest {
     void listsBundledExamplesWithSummaries() throws Exception {
         mockMvc.perform(get("/api/v1/plc/examples"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(4)))
+                .andExpect(jsonPath("$", hasSize(6)))
                 .andExpect(jsonPath("$[0].id").value("start-stop-self-hold"))
                 .andExpect(jsonPath("$[0].durationMs").value(1000))
                 .andExpect(jsonPath("$[0].scanCycleMs").value(10))
@@ -50,7 +50,13 @@ class PlcScenarioControllerTest {
                 .andExpect(jsonPath("$[2].rungCount").value(8))
                 .andExpect(jsonPath("$[3].id").value("cylinder-vision-sort"))
                 .andExpect(jsonPath("$[3].rungCount").value(13))
-                .andExpect(jsonPath("$[3].eventCount").value(7));
+                .andExpect(jsonPath("$[3].eventCount").value(7))
+                .andExpect(jsonPath("$[4].id").value("closed-loop-cylinder-sort"))
+                .andExpect(jsonPath("$[4].rungCount").value(13))
+                .andExpect(jsonPath("$[4].eventCount").value(1))
+                .andExpect(jsonPath("$[5].id").value("closed-loop-conveyor-count"))
+                .andExpect(jsonPath("$[5].rungCount").value(3))
+                .andExpect(jsonPath("$[5].eventCount").value(2));
     }
 
     @Test
@@ -178,6 +184,8 @@ class PlcScenarioControllerTest {
                 .andExpect(jsonPath("$.scanCount").value(11))
                 .andExpect(jsonPath("$.outputs['Q0.0']").value(false))
                 .andExpect(jsonPath("$.inputs['I0.0']").value(false))
+                .andExpect(jsonPath("$.plantStats").doesNotExist())
+                .andExpect(jsonPath("$.kpis").doesNotExist())
                 .andExpect(jsonPath("$.outputStats[0].address").value("Q0.0"))
                 .andExpect(jsonPath("$.outputStats[0].transitions").value(2))
                 .andExpect(jsonPath("$.outputStats[0].onMs").value(50))
@@ -194,6 +202,73 @@ class PlcScenarioControllerTest {
                 .andExpect(jsonPath("$.trace[3].tMs").value(50))
                 .andExpect(jsonPath("$.trace[3].kind").value("OUTPUT"))
                 .andExpect(jsonPath("$.trace[3].value").value(false));
+    }
+
+    @Test
+    void closedLoopExampleReturnsPlantStatsAndKpis() throws Exception {
+        MvcResult fetched = mockMvc.perform(get("/api/v1/plc/examples/closed-loop-cylinder-sort"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.plant.seed").value(42))
+                .andExpect(jsonPath("$.plant.devices", hasSize(2)))
+                .andExpect(jsonPath("$.plant.devices[0].kind").value("CYLINDER"))
+                .andExpect(jsonPath("$.plant.devices[1].kind").value("VISION_STATION"))
+                .andReturn();
+        MvcResult run = mockMvc.perform(post("/api/v1/plc/scenarios/run")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(fetched.getResponse().getContentAsByteArray()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outputs['Q0.0']").value(false))
+                .andExpect(jsonPath("$.inputs['I0.1']").value(true))
+                .andExpect(jsonPath("$.inputs['I0.2']").value(false))
+                .andExpect(jsonPath("$.plantStats", hasSize(2)))
+                .andExpect(jsonPath("$.plantStats[0].deviceId").value("cyl1"))
+                .andExpect(jsonPath("$.plantStats[0].kind").value("CYLINDER"))
+                .andExpect(jsonPath("$.plantStats[0].state").value("RETRACTED"))
+                .andExpect(jsonPath("$.plantStats[0].extendCount").value(1))
+                .andExpect(jsonPath("$.plantStats[0].retractCount").value(1))
+                .andExpect(jsonPath("$.plantStats[0].movingMs").value(400))
+                .andExpect(jsonPath("$.plantStats[0].stalledMs").value(0))
+                .andExpect(jsonPath("$.plantStats[0].inspections").doesNotExist())
+                .andExpect(jsonPath("$.plantStats[1].deviceId").value("cam1"))
+                .andExpect(jsonPath("$.plantStats[1].kind").value("VISION_STATION"))
+                .andExpect(jsonPath("$.plantStats[1].state").value("IDLE"))
+                .andExpect(jsonPath("$.plantStats[1].inspections").value(1))
+                .andExpect(jsonPath("$.plantStats[1].passCount").value(1))
+                .andExpect(jsonPath("$.plantStats[1].ngCount").value(0))
+                .andExpect(jsonPath("$.plantStats[1].yieldRate").value(1.0))
+                .andExpect(jsonPath("$.plantStats[1].busyMs").value(200))
+                .andExpect(jsonPath("$.plantStats[1].extendCount").doesNotExist())
+                .andExpect(jsonPath("$.kpis.cylindersExtended").value(1))
+                .andExpect(jsonPath("$.kpis.cylindersRetracted").value(1))
+                .andExpect(jsonPath("$.kpis.cylinderMovingMs").value(400))
+                .andExpect(jsonPath("$.kpis.cylinderStalledMs").value(0))
+                .andExpect(jsonPath("$.kpis.inspections").value(1))
+                .andExpect(jsonPath("$.kpis.passed").value(1))
+                .andExpect(jsonPath("$.kpis.rejected").value(0))
+                .andExpect(jsonPath("$.kpis.yieldRate").value(1.0))
+                .andExpect(jsonPath("$.kpis.visionBusyMs").value(200))
+                .andExpect(jsonPath("$.kpis.partsDetected").value(0))
+                .andExpect(jsonPath("$.kpis.conveyorRunningMs").value(0))
+                .andReturn();
+
+        JsonNode tree = objectMapper.readTree(run.getResponse().getContentAsByteArray());
+        java.util.List<String> plantStates = new java.util.ArrayList<>();
+        for (JsonNode entry : tree.withArray("trace")) {
+            if ("PLANT".equals(entry.get("kind").asText())) {
+                plantStates.add(entry.get("tMs").asLong() + ":" + entry.get("address").asText() + ":"
+                        + entry.get("value").asText());
+            }
+        }
+        assertEquals(java.util.List.of(
+                "0:cyl1:RETRACTED",
+                "0:cam1:IDLE",
+                "110:cyl1:EXTENDING",
+                "300:cyl1:EXTENDED",
+                "310:cam1:BUSY",
+                "510:cam1:PASS",
+                "520:cyl1:RETRACTING",
+                "520:cam1:IDLE",
+                "710:cyl1:RETRACTED"), plantStates);
     }
 
     @Test

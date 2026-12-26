@@ -21,6 +21,8 @@ public final class PlcValidator {
     public static final int MAX_CONDITIONS_PER_GROUP = 64;
     public static final int MAX_PARALLEL_BRANCHES = 16;
     public static final int MAX_EVENTS = 10_000;
+    public static final int MAX_PLANT_DEVICES = 100;
+    public static final long MAX_JITTER_MS = 60_000;
     public static final int MAX_TRACE_EVENTS = 100_000;
     public static final int MAX_COUNTER_PRESET = 1_000_000;
     public static final int MAX_NAME_LENGTH = 200;
@@ -30,6 +32,9 @@ public final class PlcValidator {
     public static final Set<String> OUTPUT_KINDS = Set.of("COIL", "SET", "RESET", "TON", "TOF", "CTU");
     public static final Set<String> COMPARISON_OPS = Set.of("==", "!=", "<", "<=", ">", ">=");
     public static final Set<String> EVENT_KINDS = Set.of("SET_BIT", "CLEAR_BIT", "PULSE_BIT", "WRITE_VALUE");
+    public static final Set<String> DEVICE_KINDS = Set.of(
+            PlcDevice.KIND_CYLINDER, PlcDevice.KIND_VISION_STATION, PlcDevice.KIND_CONVEYOR);
+    public static final Set<String> INITIAL_POSITIONS = Set.of("RETRACTED", "EXTENDED");
 
     private static final Pattern IDENTIFIER = Pattern.compile("^[A-Za-z_][A-Za-z0-9_.-]{0,63}$");
 
@@ -88,6 +93,7 @@ public final class PlcValidator {
 
         validateProgram(scenario.program(), errors);
         validateEvents(scenario.events(), durationMs, durationValid, errors);
+        validatePlant(scenario.plant(), errors);
         return errors;
     }
 
@@ -322,6 +328,188 @@ public final class PlcValidator {
                 }
             }
         }
+    }
+
+    private static void validatePlant(PlcPlant plant, List<String> errors) {
+        if (plant == null) {
+            return;
+        }
+        if (plant.seed() != null && (plant.seed() < 0 || plant.seed() > Integer.MAX_VALUE)) {
+            errors.add("plant.seed: must be in 0.." + Integer.MAX_VALUE + ".");
+        }
+        if (plant.devices() == null || plant.devices().isEmpty()) {
+            errors.add("plant.devices: must contain at least one device.");
+            return;
+        }
+        if (plant.devices().size() > MAX_PLANT_DEVICES) {
+            errors.add("plant.devices: must contain at most " + MAX_PLANT_DEVICES + " devices.");
+        }
+        Set<String> deviceIds = new HashSet<>();
+        // canonical write bit -> path of the field that owns it
+        java.util.Map<String, String> writtenBits = new java.util.HashMap<>();
+        for (int i = 0; i < plant.devices().size(); i++) {
+            validateDevice(plant.devices().get(i), "plant.devices[" + i + "]", deviceIds, writtenBits, errors);
+        }
+    }
+
+    private static void validateDevice(PlcDevice device, String path, Set<String> deviceIds,
+            java.util.Map<String, String> writtenBits, List<String> errors) {
+        if (device == null) {
+            errors.add(path + ": device must not be null.");
+            return;
+        }
+        if (device.id() == null || device.id().isBlank()) {
+            errors.add(path + ".id: must not be blank.");
+        } else if (!isIdentifier(device.id())) {
+            errors.add(path + ".id: must match " + IDENTIFIER.pattern() + ".");
+        } else if (!deviceIds.add(device.id())) {
+            errors.add(path + ".id: duplicate device id '" + device.id() + "'.");
+        }
+        String kind = device.kind();
+        if (kind == null || !DEVICE_KINDS.contains(kind)) {
+            errors.add(path + ".kind: must be one of CYLINDER, VISION_STATION, CONVEYOR.");
+            return;
+        }
+        switch (kind) {
+            case PlcDevice.KIND_CYLINDER -> validateCylinder(device, path, writtenBits, errors);
+            case PlcDevice.KIND_VISION_STATION -> validateVisionStation(device, path, writtenBits, errors);
+            case PlcDevice.KIND_CONVEYOR -> validateConveyor(device, path, writtenBits, errors);
+            default -> {
+                // unreachable: kind was validated above
+            }
+        }
+    }
+
+    private static void validateCylinder(PlcDevice device, String path, java.util.Map<String, String> writtenBits,
+            List<String> errors) {
+        rejectDeviceFields(device, path, PlcDevice.KIND_CYLINDER, errors,
+                device.triggerOutput(), "triggerOutput", device.passBit(), "passBit", device.ngBit(), "ngBit",
+                device.inspectionMs(), "inspectionMs", device.inspectionJitterMs(), "inspectionJitterMs",
+                device.passProbability(), "passProbability", device.runOutput(), "runOutput", device.partSensor(),
+                "partSensor", device.spacingMs(), "spacingMs", device.presentMs(), "presentMs", device.offsetMs(),
+                "offsetMs");
+        PlcAddress extend = validatePlantReadBit(device.extendOutput(), path + ".extendOutput", errors);
+        PlcAddress retract = device.retractOutput() == null ? null
+                : validatePlantReadBit(device.retractOutput(), path + ".retractOutput", errors);
+        if (extend != null && retract != null && extend.canonical().equals(retract.canonical())) {
+            errors.add(path + ".retractOutput: must differ from extendOutput.");
+        }
+        PlcAddress extended = registerPlantWriteBit(device.extendedInput(), path + ".extendedInput", writtenBits,
+                errors);
+        PlcAddress retracted = registerPlantWriteBit(device.retractedInput(), path + ".retractedInput", writtenBits,
+                errors);
+        if (extended != null && retracted != null && extended.canonical().equals(retracted.canonical())) {
+            errors.add(path + ".retractedInput: must differ from extendedInput.");
+        }
+        validateDeviceDuration(device.strokeMs(), path + ".strokeMs", 1, MAX_DURATION_MS, true, errors);
+        validateDeviceDuration(device.retractMs(), path + ".retractMs", 1, MAX_DURATION_MS, false, errors);
+        validateDeviceDuration(device.strokeJitterMs(), path + ".strokeJitterMs", 0, MAX_JITTER_MS, false, errors);
+        if (device.initialPosition() != null && !INITIAL_POSITIONS.contains(device.initialPosition())) {
+            errors.add(path + ".initialPosition: must be RETRACTED or EXTENDED.");
+        }
+    }
+
+    private static void validateVisionStation(PlcDevice device, String path, java.util.Map<String, String> writtenBits,
+            List<String> errors) {
+        rejectDeviceFields(device, path, PlcDevice.KIND_VISION_STATION, errors,
+                device.extendOutput(), "extendOutput", device.retractOutput(), "retractOutput", device.extendedInput(),
+                "extendedInput", device.retractedInput(), "retractedInput", device.strokeMs(), "strokeMs",
+                device.retractMs(), "retractMs", device.strokeJitterMs(), "strokeJitterMs", device.initialPosition(),
+                "initialPosition", device.runOutput(), "runOutput", device.partSensor(), "partSensor", device.spacingMs(),
+                "spacingMs", device.presentMs(), "presentMs", device.offsetMs(), "offsetMs");
+        validatePlantReadBit(device.triggerOutput(), path + ".triggerOutput", errors);
+        PlcAddress pass = registerPlantWriteBit(device.passBit(), path + ".passBit", writtenBits, errors);
+        PlcAddress ng = registerPlantWriteBit(device.ngBit(), path + ".ngBit", writtenBits, errors);
+        if (pass != null && ng != null && pass.canonical().equals(ng.canonical())) {
+            errors.add(path + ".ngBit: must differ from passBit.");
+        }
+        validateDeviceDuration(device.inspectionMs(), path + ".inspectionMs", 0, MAX_DURATION_MS, true, errors);
+        validateDeviceDuration(device.inspectionJitterMs(), path + ".inspectionJitterMs", 0, MAX_JITTER_MS, false,
+                errors);
+        if (device.passProbability() != null
+                && (device.passProbability().isNaN() || device.passProbability() < 0.0 || device.passProbability() > 1.0)) {
+            errors.add(path + ".passProbability: must be in 0..1.");
+        }
+    }
+
+    private static void validateConveyor(PlcDevice device, String path, java.util.Map<String, String> writtenBits,
+            List<String> errors) {
+        rejectDeviceFields(device, path, PlcDevice.KIND_CONVEYOR, errors,
+                device.extendOutput(), "extendOutput", device.retractOutput(), "retractOutput", device.extendedInput(),
+                "extendedInput", device.retractedInput(), "retractedInput", device.strokeMs(), "strokeMs",
+                device.retractMs(), "retractMs", device.strokeJitterMs(), "strokeJitterMs", device.initialPosition(),
+                "initialPosition", device.triggerOutput(), "triggerOutput", device.passBit(), "passBit", device.ngBit(),
+                "ngBit", device.inspectionMs(), "inspectionMs", device.inspectionJitterMs(), "inspectionJitterMs",
+                device.passProbability(), "passProbability");
+        validatePlantReadBit(device.runOutput(), path + ".runOutput", errors);
+        registerPlantWriteBit(device.partSensor(), path + ".partSensor", writtenBits, errors);
+        validateDeviceDuration(device.spacingMs(), path + ".spacingMs", 1, MAX_DURATION_MS, true, errors);
+        boolean presentValid = validateDeviceDuration(device.presentMs(), path + ".presentMs", 1, MAX_DURATION_MS,
+                true, errors);
+        if (presentValid && device.spacingMs() != null && device.spacingMs() >= 1 && device.presentMs() > device.spacingMs()) {
+            errors.add(path + ".presentMs: must be <= spacingMs (" + device.spacingMs() + ").");
+        }
+        if (device.offsetMs() != null) {
+            if (device.offsetMs() < 0 || device.offsetMs() > MAX_DURATION_MS) {
+                errors.add(path + ".offsetMs: must be in 0.." + MAX_DURATION_MS + ".");
+            } else if (device.spacingMs() != null && device.spacingMs() >= 1 && device.offsetMs() >= device.spacingMs()) {
+                errors.add(path + ".offsetMs: must be < spacingMs (" + device.spacingMs() + ").");
+            }
+        }
+    }
+
+    private static void rejectDeviceFields(PlcDevice device, String path, String kind, List<String> errors,
+            Object... fieldValueAndName) {
+        for (int i = 0; i + 1 < fieldValueAndName.length; i += 2) {
+            if (fieldValueAndName[i] != null) {
+                errors.add(path + "." + fieldValueAndName[i + 1] + ": not allowed for " + kind + ".");
+            }
+        }
+    }
+
+    private static boolean validateDeviceDuration(Long value, String path, long min, long max, boolean required,
+            List<String> errors) {
+        if (value == null) {
+            if (required) {
+                errors.add(path + ": must not be null.");
+                return false;
+            }
+            return false;
+        }
+        if (value < min || value > max) {
+            errors.add(path + ": must be in " + min + ".." + max + ".");
+            return false;
+        }
+        return true;
+    }
+
+    private static PlcAddress validatePlantReadBit(String text, String path, List<String> errors) {
+        PlcAddress address = parseAddress(text, path, errors);
+        if (address != null && (!address.isBit() || !address.isProgramWritableBit())) {
+            errors.add(path + ": must be a bit address in Q, M or DB (In.b is driven by the plant).");
+            return null;
+        }
+        return address;
+    }
+
+    private static PlcAddress registerPlantWriteBit(String text, String path, java.util.Map<String, String> writtenBits,
+            List<String> errors) {
+        PlcAddress address = parseAddress(text, path, errors);
+        if (address == null) {
+            return null;
+        }
+        if (!address.isExternallyWritableBit()) {
+            errors.add(path + ": must be a bit address in I, M or DB (Qn.b is driven by the program).");
+            return null;
+        }
+        String key = address.canonical();
+        String owner = writtenBits.get(key);
+        if (owner != null) {
+            errors.add(path + ": bit " + key + " is already written by " + owner + ".");
+        } else {
+            writtenBits.put(key, path);
+        }
+        return address;
     }
 
     private static void validateIdentifier(String value, String path, List<String> errors) {

@@ -20,6 +20,8 @@ This directory is the **single source of truth** for the JSON Schemas, example f
 | `examples/feasibility-report.json` | Feasibility report sample |
 | `examples/plc-scenario-cylinder-sort.json` | Sample PLC scenario: cylinder extend -> vision inspection -> sort |
 | `examples/plc-scenario-vision-handshake.json` | Sample PLC scenario: Vision recipe handshake (DB1/DB2/M10 layout) |
+| `examples/plc-scenario-closed-loop-cylinder-sort.json` | Sample PLC scenario (closed-loop): cylinder + vision station plant model sort cell |
+| `examples/plc-scenario-closed-loop-conveyor-count.json` | Sample PLC scenario (closed-loop): conveyor feed + photo-eye counting + batch-full stop |
 | `tests/test_contracts.py` | Schema validation and positive/negative contract tests |
 
 ## Conventions
@@ -96,6 +98,13 @@ This directory is the **single source of truth** for the JSON Schemas, example f
 - Stimuli: `SET_BIT`/`CLEAR_BIT` (I/M/DBX bits), `PULSE_BIT` (+`durationMs`, pulse must finish within `durationMs`), `WRITE_VALUE` (numeric DB operand + `value`); each applies before the first scan `>= atMs`.
 - Cross-field limits (event time and pulse end <= `durationMs`, at most 200000 scans, unique rung/timer/counter names, operand width bounds, and more) are enforced by the service validator and reported as `400 INVALID_PLC_SCENARIO` with `details[]`.
 
+- Optional closed-loop `plant`: `seed` (0..2147483647, default 0) + `devices[]` (1..100). `kind` selects one of three shapes and only that kind's fields are allowed:
+  - `CYLINDER`: `extendOutput` (required) / `retractOutput` (optional) read `Q/M/DBX`; `extendedInput` / `retractedInput` write `I/M/DBX`; `strokeMs` (required), `retractMs`, `strokeJitterMs` (0..60000), `initialPosition` (`RETRACTED` / `EXTENDED`).
+  - `VISION_STATION`: `triggerOutput` (read), `passBit` / `ngBit` (write), `inspectionMs` (>= 0), `inspectionJitterMs`, `passProbability` (0..1).
+  - `CONVEYOR`: `runOutput` (read), `partSensor` (write), `spacingMs`, `presentMs`, `offsetMs`.
+  - Device read addresses must be `Q/M/DBX`, write addresses must be `I/M/DBX` and globally unique; cross-field limits (`presentMs <= spacingMs`, `offsetMs < spacingMs`, `retractOutput != extendOutput`, and more) are enforced by the service validator.
+- Examples using `plant`: `examples/plc-scenario-closed-loop-cylinder-sort.json`, `examples/plc-scenario-closed-loop-conveyor-count.json`.
+
 ## Versioning rules
 
 - Adding **optional** fields or relaxing constraints keeps the same major version `schemaVersion: "1.0"`.
@@ -110,4 +119,4 @@ py -3 -m pip install jsonschema==4.26.0 pytest==8.3.4
 py -3 -m pytest contracts/tests -q
 ```
 
-Coverage: schema validity (Draft 2020-12) and `$id` stability; all examples validate; referential integrity inside sample scenarios (routes/connections/orders point to existing stations and products); non-decreasing event timestamps; negative cases for Scenario / SimEvent / ValidationResult / FeasibilityReport / PLC Scenario (missing fields, unknown fields, out-of-range values, invalid enums, `valid=true` carrying an error, PLC outputs writing input bits, pulses without duration, and more).
+Coverage: schema validity (Draft 2020-12) and `$id` stability; all examples validate; referential integrity inside sample scenarios (routes/connections/orders point to existing stations and products); non-decreasing event timestamps; negative cases for Scenario / SimEvent / ValidationResult / FeasibilityReport / PLC Scenario (missing fields, unknown fields, out-of-range values, invalid enums, `valid=true` carrying an error, PLC outputs writing input bits, pulses without duration, PLC plant device kind/field mismatches, plant reading input bits or writing output bits, negative seeds, and more).

@@ -13,6 +13,8 @@ import java.util.List;
  * @param scanCycleMs   optional scan cycle in milliseconds (default 10, 1..60000)
  * @param program       ladder program (required)
  * @param events        optional timed stimuli; defaults to none
+ * @param plant         optional closed-loop plant model (cylinders, vision station, conveyor);
+ *                      when present its devices drive sensor / result bits every scan
  */
 public record PlcScenario(
         String schemaVersion,
@@ -21,5 +23,6 @@ public record PlcScenario(
         Long durationMs,
         Long scanCycleMs,
         PlcProgram program,
-        List<PlcEvent> events) {
+        List<PlcEvent> events,
+        PlcPlant plant) {
 }

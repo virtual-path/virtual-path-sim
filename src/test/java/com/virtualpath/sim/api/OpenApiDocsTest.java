@@ -133,6 +133,16 @@ class OpenApiDocsTest {
         assertTrue(scenario.path("properties").has("program"), "PlcScenario.program missing from schema");
         assertTrue(scenario.path("properties").has("events"), "PlcScenario.events missing from schema");
         assertTrue(scenario.path("properties").has("scanCycleMs"), "PlcScenario.scanCycleMs missing from schema");
+        assertTrue(scenario.path("properties").has("plant"), "PlcScenario.plant missing from schema");
+        JsonNode device = doc.at("/components/schemas/PlcDevice");
+        for (String field : List.of("id", "kind", "extendOutput", "triggerOutput", "runOutput")) {
+            assertTrue(device.path("properties").has(field), "PlcDevice." + field + " missing from schema");
+        }
+        JsonNode plantStats = doc.at("/components/schemas/PlcPlantStats");
+        for (String field : List.of("deviceId", "kind", "state", "inspections", "partsDetected")) {
+            assertTrue(plantStats.path("properties").has(field),
+                    "PlcPlantStats." + field + " missing from schema");
+        }
         JsonNode result = doc.at("/components/schemas/PlcRunResult");
         for (String field : List.of("outputs", "memoryBits", "dataBlocks", "timers", "counters", "outputStats",
                 "trace")) {
